@@ -16,7 +16,7 @@ def rodar_extracao_vencimentos():
         page.goto("https://ds-login.imile.com/", wait_until="domcontentloaded")
         page.fill('input[type="text"]', os.getenv("IMILE_USER"))
         page.fill('input[type="password"]', os.getenv("IMILE_PASS"))
-        page.get_by_role("button", name="登录").click()
+        page.get_by_role("button", name="登录", exact=True).first.click()
         
         page.wait_for_load_state("domcontentloaded")
         page.wait_for_timeout(5000)

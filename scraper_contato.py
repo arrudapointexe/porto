@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import time
 import shutil
@@ -99,13 +100,13 @@ def buscar_dados_contato_imile(codigo, usuario, senha):
                 page.goto("https://ds.imile.com/#/DSOperation/WaybillManagement/dsTrackQuery", wait_until="domcontentloaded")
                 
                 target_f = None
-                for _ in range(10):
+                for _ in range(12):
                     for f in page.frames:
                         try:
-                            el = f.locator('.search-input input, input[placeholder*="insira"]').first
+                            el = f.locator('.search-input input, input[placeholder*="insira"], input[placeholder*="Please"], input[placeholder*="please"], textarea').first
                             if el.is_visible(timeout=500):
                                 el.fill(str(codigo))
-                                f.locator('.search-btn, button:has-text("Pesquisar")').first.click(force=True)
+                                f.locator('.search-btn, button:has-text("Pesquisar"), button:has-text("Search"), button:has-text("Query")').first.click(force=True)
                                 target_f = f
                                 break
                         except Exception:
@@ -118,13 +119,16 @@ def buscar_dados_contato_imile(codigo, usuario, senha):
                     page.wait_for_timeout(3000)
                     
                     try:
-                        target_f.get_by_role("tab", name="CUSTOMER INFO").first.click(force=True)
+                        try:
+                            target_f.get_by_role("tab", name=re.compile(r"CUSTOMER INFO|INFORMAÇÃO DO CLIENTE|INFORMAÇÕES DO CLIENTE", re.IGNORECASE)).first.click(force=True)
+                        except Exception:
+                            target_f.get_by_text(re.compile(r"CUSTOMER INFO|INFORMAÇÃO DO CLIENTE|INFORMAÇÕES DO CLIENTE", re.IGNORECASE)).first.click(force=True)
                     except Exception:
                         pass
                     page.wait_for_timeout(1000) 
                     
                     try: 
-                        olho = target_f.locator('.detail-item', has_text="Customer Name").locator('svg, [role="button"]').first
+                        olho = target_f.locator('.detail-item', has_text=re.compile(r"Customer Name|Nome do Cliente", re.IGNORECASE)).locator('svg, [role="button"]').first
                         if olho.is_visible(timeout=1000):
                             olho.click(force=True)
                             page.wait_for_timeout(1500)
@@ -132,7 +136,7 @@ def buscar_dados_contato_imile(codigo, usuario, senha):
                         pass
 
                     try: 
-                        olho_tel = target_f.locator('.detail-item', has_text="Customer phone").locator('svg, [role="button"]').first
+                        olho_tel = target_f.locator('.detail-item', has_text=re.compile(r"Customer phone|Telefone do Cliente|Telefone", re.IGNORECASE)).locator('svg, [role="button"]').first
                         if olho_tel.is_visible(timeout=1000):
                             olho_tel.click(force=True)
                             page.wait_for_timeout(1500)
@@ -157,13 +161,13 @@ def buscar_dados_contato_imile(codigo, usuario, senha):
 
                     try:
                         try:
-                            target_f.get_by_role("tab", name="PRODUCT INFO").first.click(force=True)
+                            target_f.get_by_role("tab", name=re.compile(r"PRODUCT INFO|INFORMAÇÃO DO PRODUTO|INFORMAÇÕES DO PRODUTO|PRODUTO", re.IGNORECASE)).first.click(force=True)
                         except Exception:
-                            target_f.get_by_text("PRODUCT INFO").first.click(force=True)
+                            target_f.get_by_text(re.compile(r"PRODUCT INFO|INFORMAÇÃO DO PRODUTO|INFORMAÇÕES DO PRODUTO|PRODUTO", re.IGNORECASE)).first.click(force=True)
                         page.wait_for_timeout(1000) 
                         
                         try:
-                            olho_prod = target_f.locator('.detail-item', has_text="Goods name").locator('svg, [role="button"]').first
+                            olho_prod = target_f.locator('.detail-item', has_text=re.compile(r"Goods name|mercadoria|produto", re.IGNORECASE)).locator('svg, [role="button"]').first
                             if olho_prod.is_visible(timeout=1000):
                                 olho_prod.click(force=True)
                                 page.wait_for_timeout(1500)
@@ -172,11 +176,15 @@ def buscar_dados_contato_imile(codigo, usuario, senha):
                         
                         produto = target_f.evaluate('''() => {
                             const buscar = (t) => {
+                                const termos = t.split("|").map(s => s.trim().toLowerCase());
                                 const items = Array.from(document.querySelectorAll('.detail-item'));
-                                const found = items.find(i => i.innerText.includes(t));
+                                const found = items.find(i => {
+                                    const text = i.innerText.toLowerCase();
+                                    return termos.some(termo => text.includes(termo));
+                                });
                                 return found ? found.querySelector('.value').innerText.replace("****", "").trim() : "N/A";
                             };
-                            return buscar("Goods name");
+                            return buscar("Goods name|mercadoria|produto");
                         }''')
                     except Exception: 
                         produto = "N/A"

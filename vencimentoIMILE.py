@@ -145,7 +145,7 @@ def processar_conta(sigla, usuario, senha, p):
         page.goto("https://ds-login.imile.com/", wait_until="domcontentloaded")
         page.fill('input[type="text"]', usuario)
         page.fill('input[type="password"]', senha)
-        page.get_by_role("button", name=re.compile(r"登录|Conecte-se|Login", re.IGNORECASE)).click()
+        page.get_by_role("button", name=re.compile(r"^\s*(登录|Conecte-se|Login|Entrar)\s*$", re.IGNORECASE)).first.click()
         page.wait_for_load_state("domcontentloaded")
         page.wait_for_timeout(5000)
 

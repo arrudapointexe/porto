@@ -9,7 +9,7 @@ def login_imile(page, usuario, senha):
     
     page.fill('input[type="text"]', str(usuario or ""))
     page.fill('input[type="password"]', str(senha or ""))
-    page.get_by_role("button", name=re.compile(r"登录|Conecte-se|Login", re.IGNORECASE)).click()
+    page.get_by_role("button", name=re.compile(r"^\s*(登录|Conecte-se|Login|Entrar)\s*$", re.IGNORECASE)).first.click()
     
     page.wait_for_load_state("domcontentloaded")
     page.wait_for_timeout(5000)

@@ -203,7 +203,11 @@ def obter_credenciais_base(sigla_base):
     sigla = str(sigla_base or '').strip().upper()
     try:
         u_sec = st.secrets.get(f"IMILE_{sigla}_USER")
-        s_sec = st.secrets.get(f"IMILE_{sigla}_PASS") or st.secrets.get(f"{sigla}_IMILE_PASS")
+        s_sec = (
+            st.secrets.get(f"IMILE_{sigla}_PASS")
+            or st.secrets.get(f"{sigla}_IMILE_PASS")
+            or st.secrets.get("IMILE_PASS")
+        )
         if u_sec and s_sec:
             return u_sec, s_sec
     except Exception:
@@ -212,8 +216,14 @@ def obter_credenciais_base(sigla_base):
         for b, u, s in config.BASES_SLA:
             if str(b).strip().upper() == sigla and u and s:
                 return u, s
-    # Fallback para ITR ou JML
-    return os.getenv("IMILE_ITR_USER"), os.getenv("ITR_IMILE_PASS")
+    u_env = os.getenv(f"IMILE_{sigla}_USER") or os.getenv("IMILE_ITR_USER")
+    s_env = (
+        os.getenv(f"IMILE_{sigla}_PASS")
+        or os.getenv(f"{sigla}_IMILE_PASS")
+        or os.getenv("IMILE_PASS")
+        or os.getenv("ITR_IMILE_PASS")
+    )
+    return u_env, s_env
 
 def formatar_telefone(tel):
     """Higieniza número de telefone para o formato padrão internacional 55+DDD+NUM."""
@@ -1276,11 +1286,12 @@ def render_aba_rota(df_rota, base_contexto):
                                 
                                 if not res.get('telefone') or res['telefone'] == "N/A":
                                     msg_err = res.get('erro', 'Telefone não achado')
-                                    btn_ph.warning(f"⚠️ {msg_err}")
-                                    btn_ph.markdown(
-                                        f'<a href="https://ds.imile.com/#/DSOperation/WaybillManagement/dsTrackQuery" target="_blank" style="color: #38bdf8; font-size: 0.8rem; text-decoration: underline;">🔗 Abrir iMile ({awb})</a>',
-                                        unsafe_allow_html=True
-                                    )
+                                    with btn_ph.container():
+                                        st.warning(f"⚠️ {msg_err}")
+                                        st.markdown(
+                                            f'<a href="https://ds.imile.com/#/DSOperation/WaybillManagement/dsTrackQuery" target="_blank" style="color: #38bdf8; font-size: 0.8rem; text-decoration: underline;">🔗 Abrir iMile ({awb})</a>',
+                                            unsafe_allow_html=True
+                                        )
                                 else:
                                     link = gerar_link_whatsapp(
                                         res['telefone'], res.get('nome', ''),
@@ -1518,11 +1529,12 @@ def render_aba_piso(df_piso, base_contexto):
                                 
                                 if not res.get('telefone') or res['telefone'] == "N/A":
                                     msg_err = res.get('erro', 'Telefone não achado')
-                                    btn_ph.warning(f"⚠️ {msg_err}")
-                                    btn_ph.markdown(
-                                        f'<a href="https://ds.imile.com/#/DSOperation/WaybillManagement/dsTrackQuery" target="_blank" style="color: #38bdf8; font-size: 0.8rem; text-decoration: underline;">🔗 Abrir iMile ({awb})</a>',
-                                        unsafe_allow_html=True
-                                    )
+                                    with btn_ph.container():
+                                        st.warning(f"⚠️ {msg_err}")
+                                        st.markdown(
+                                            f'<a href="https://ds.imile.com/#/DSOperation/WaybillManagement/dsTrackQuery" target="_blank" style="color: #38bdf8; font-size: 0.8rem; text-decoration: underline;">🔗 Abrir iMile ({awb})</a>',
+                                            unsafe_allow_html=True
+                                        )
                                 else:
                                     link = gerar_link_whatsapp(
                                         res['telefone'], res.get('nome', ''),

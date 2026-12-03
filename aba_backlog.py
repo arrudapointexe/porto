@@ -266,7 +266,11 @@ def _obter_credenciais_base(sigla_base):
     sigla = _txt(sigla_base).upper() or "ITR"
     try:
         u_sec = st.secrets.get(f"IMILE_{sigla}_USER")
-        s_sec = st.secrets.get(f"IMILE_{sigla}_PASS") or st.secrets.get(f"{sigla}_IMILE_PASS")
+        s_sec = (
+            st.secrets.get(f"IMILE_{sigla}_PASS")
+            or st.secrets.get(f"{sigla}_IMILE_PASS")
+            or st.secrets.get("IMILE_PASS")
+        )
         if u_sec and s_sec:
             return u_sec, s_sec
     except Exception:
@@ -275,7 +279,14 @@ def _obter_credenciais_base(sigla_base):
         for b, u, s in config.BASES_SLA:
             if str(b).strip().upper() == sigla and u and s:
                 return u, s
-    return os.getenv("IMILE_ITR_USER"), os.getenv("ITR_IMILE_PASS")
+    u_env = os.getenv(f"IMILE_{sigla}_USER") or os.getenv("IMILE_ITR_USER")
+    s_env = (
+        os.getenv(f"IMILE_{sigla}_PASS")
+        or os.getenv(f"{sigla}_IMILE_PASS")
+        or os.getenv("IMILE_PASS")
+        or os.getenv("ITR_IMILE_PASS")
+    )
+    return u_env, s_env
 
 
 def _gerar_link_whatsapp(telefone, nome, awb, endereco, base_sigla="", produto=""):

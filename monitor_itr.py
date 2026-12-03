@@ -193,15 +193,24 @@ def limpar_texto(txt):
 def obter_credenciais_itr():
     """Busca credenciais específicas da base de ITR no config ou secrets."""
     try:
-        if "IMILE_ITR_USER" in st.secrets and "ITR_IMILE_PASS" in st.secrets:
-            return st.secrets["IMILE_ITR_USER"], st.secrets["ITR_IMILE_PASS"]
+        u_sec = st.secrets.get("IMILE_ITR_USER")
+        s_sec = (
+            st.secrets.get("ITR_IMILE_PASS")
+            or st.secrets.get("IMILE_ITR_PASS")
+            or st.secrets.get("IMILE_PASS")
+        )
+        if u_sec and s_sec:
+            return u_sec, s_sec
     except Exception:
         pass
     if config and hasattr(config, 'BASES_SLA'):
         for b, u, s in config.BASES_SLA:
             if str(b).strip().upper() == "ITR" and u and s:
                 return u, s
-    return os.getenv("IMILE_ITR_USER"), os.getenv("ITR_IMILE_PASS")
+    return (
+        os.getenv("IMILE_ITR_USER"),
+        os.getenv("ITR_IMILE_PASS") or os.getenv("IMILE_ITR_PASS") or os.getenv("IMILE_PASS"),
+    )
 
 def formatar_telefone(tel):
     """Higieniza número de telefone para o formato padrão internacional 55+DDD+NUM."""
@@ -1040,11 +1049,12 @@ def render_aba_rota(df_rota):
                                 
                                 if not res.get('telefone') or res['telefone'] == "N/A":
                                     msg_err = res.get('erro', 'Telefone não achado')
-                                    btn_ph.warning(f"⚠️ {msg_err}")
-                                    btn_ph.markdown(
-                                        f'<a href="https://ds.imile.com/#/DSOperation/WaybillManagement/dsTrackQuery" target="_blank" style="color: #38bdf8; font-size: 0.8rem; text-decoration: underline;">🔗 Abrir iMile ({awb})</a>',
-                                        unsafe_allow_html=True
-                                    )
+                                    with btn_ph.container():
+                                        st.warning(f"⚠️ {msg_err}")
+                                        st.markdown(
+                                            f'<a href="https://ds.imile.com/#/DSOperation/WaybillManagement/dsTrackQuery" target="_blank" style="color: #38bdf8; font-size: 0.8rem; text-decoration: underline;">🔗 Abrir iMile ({awb})</a>',
+                                            unsafe_allow_html=True
+                                        )
                                 else:
                                     link = gerar_link_whatsapp(
                                         res['telefone'], res.get('nome', ''),
@@ -1280,11 +1290,12 @@ def render_aba_piso(df_piso):
                                 
                                 if not res.get('telefone') or res['telefone'] == "N/A":
                                     msg_err = res.get('erro', 'Telefone não achado')
-                                    btn_ph.warning(f"⚠️ {msg_err}")
-                                    btn_ph.markdown(
-                                        f'<a href="https://ds.imile.com/#/DSOperation/WaybillManagement/dsTrackQuery" target="_blank" style="color: #38bdf8; font-size: 0.8rem; text-decoration: underline;">🔗 Abrir iMile ({awb})</a>',
-                                        unsafe_allow_html=True
-                                    )
+                                    with btn_ph.container():
+                                        st.warning(f"⚠️ {msg_err}")
+                                        st.markdown(
+                                            f'<a href="https://ds.imile.com/#/DSOperation/WaybillManagement/dsTrackQuery" target="_blank" style="color: #38bdf8; font-size: 0.8rem; text-decoration: underline;">🔗 Abrir iMile ({awb})</a>',
+                                            unsafe_allow_html=True
+                                        )
                                 else:
                                     link = gerar_link_whatsapp(
                                         res['telefone'], res.get('nome', ''),
