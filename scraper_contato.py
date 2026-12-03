@@ -103,10 +103,10 @@ def buscar_dados_contato_imile(codigo, usuario, senha):
                 for _ in range(12):
                     for f in page.frames:
                         try:
-                            el = f.locator('.search-input input, input[placeholder*="insira"], input[placeholder*="Please"], input[placeholder*="please"], textarea').first
+                            el = f.locator('.search-input input, input[placeholder*="insira"]').first
                             if el.is_visible(timeout=500):
                                 el.fill(str(codigo))
-                                f.locator('.search-btn, button:has-text("Pesquisar"), button:has-text("Search"), button:has-text("Query")').first.click(force=True)
+                                f.locator('.search-btn, button:has-text("Pesquisar")').first.click(force=True)
                                 target_f = f
                                 break
                         except Exception:
