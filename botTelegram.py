@@ -912,4 +912,4 @@ try:
 except Exception as e:
     print(f"⚠️ Erro ao remover webhook: {e}")
 
-bot.infinity_polling()
+bot.infinity_polling(allowed_updates=telebot.util.update_types)
