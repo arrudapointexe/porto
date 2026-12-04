@@ -14,6 +14,15 @@ try:
     import sync_time_patch  # Fix Google Auth time offset
 except ImportError:
     pass
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+try:
+    import config as _cfg_local
+except ImportError:
+    _cfg_local = None
 
 # ==============================================================
 # CONFIGURAÇÃO DA PÁGINA (Deve ser a primeira linha do Streamlit)
@@ -24,18 +33,27 @@ st.set_page_config(page_title="Gestão de Acareações", layout="wide", page_ico
 # CONFIGURAÇÕES E SECRETS
 # ==============================================================
 URL_WEBHOOK_PADRAO = "https://script.google.com/macros/s/AKfycbxxI0is8bSiwhlLl17qWrKB2X2Q5wuEqdrsBaahqFhNzV5gmW1j_0toMLPVB_xmP4eU/exec"
-try:
-    NUMERO_BASE = st.secrets.get("NUMERO_BASE", "5531971463005")
-    NUMERO_BASE_CTG = st.secrets.get("NUMERO_BASE_CTG", NUMERO_BASE) 
-    NOME_PLANILHA = st.secrets.get("NOME_PLANILHA", "acareaBase")
-    URL_WEBHOOK_DRIVE = st.secrets.get("URL_WEBHOOK_DRIVE", URL_WEBHOOK_PADRAO)
-    URL_SITE = st.secrets.get("URL_SITE", "https://imileacarea.streamlit.app")
-except:
-    NUMERO_BASE = os.getenv("NUMERO_BASE", "5531971463005")
-    NUMERO_BASE_CTG = os.getenv("NUMERO_BASE_CTG", NUMERO_BASE)
-    NOME_PLANILHA = os.getenv("NOME_PLANILHA", "acareaBase")
-    URL_WEBHOOK_DRIVE = os.getenv("URL_WEBHOOK_DRIVE", URL_WEBHOOK_PADRAO)
-    URL_SITE = os.getenv("URL_SITE", "https://imileacarea.streamlit.app")
+CHAT_ID_PADRAO = getattr(_cfg_local, "CHAT_ID_ALVO", "7078348831")
+
+def _obter_secret_ou_env(chave, padrao=""):
+    try:
+        val = st.secrets.get(chave, None)
+        if val is not None and str(val).strip() != "":
+            return str(val).strip()
+    except Exception:
+        pass
+    val_env = os.getenv(chave)
+    if val_env is not None and str(val_env).strip() != "":
+        return str(val_env).strip()
+    return padrao
+
+NUMERO_BASE = _obter_secret_ou_env("NUMERO_BASE", "5531971463005")
+NUMERO_BASE_CTG = _obter_secret_ou_env("NUMERO_BASE_CTG", NUMERO_BASE)
+NOME_PLANILHA = _obter_secret_ou_env("NOME_PLANILHA", "acareaBase")
+URL_WEBHOOK_DRIVE = _obter_secret_ou_env("URL_WEBHOOK_DRIVE", URL_WEBHOOK_PADRAO)
+URL_SITE = _obter_secret_ou_env("URL_SITE", "https://imileacarea.streamlit.app").rstrip("/")
+TELEGRAM_BOT_TOKEN = _obter_secret_ou_env("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_CHAT_ID = _obter_secret_ou_env("TELEGRAM_CHAT_ID", CHAT_ID_PADRAO)
 
 if not URL_WEBHOOK_DRIVE or "AKfycbw5jfWjFhxEatj1JhrZlPbs_0H5grj7F7zBZJjdLAZ9K7gyM2R1M_IY1OhkxccuS0FF" in str(URL_WEBHOOK_DRIVE):
     URL_WEBHOOK_DRIVE = URL_WEBHOOK_PADRAO
@@ -136,6 +154,75 @@ def upload_para_drive(arquivo_foto, nome_arquivo):
     except Exception as e:
         st.error(f"Erro de conexão com o Drive Webhook: {e}")
         return None
+
+
+def enviar_comprovante_para_validacao(arquivo_foto, base_atual, row, motorista, prazo_texto, num_ref=""):
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        st.error("Bot do Telegram não configurado (verifique TELEGRAM_BOT_TOKEN e TELEGRAM_CHAT_ID).")
+        return False
+
+    try:
+        awb = str(row.get('AWB', '')).strip()
+        nome_cli = str(row.get('Nome', 'Cliente')).strip()
+        telefone = str(row.get('Telefone', 'N/A')).strip()
+        produto = str(row.get('Produto', 'N/A')).strip()
+        if len(produto) > 120:
+            produto = produto[:117] + "..."
+
+        nome_limpo_arq = re.sub(r'[\\/:*?"<>|\r\n]+', '_', f"{base_atual}_{awb}_{nome_cli}".strip())
+        nome_img = f"{nome_limpo_arq}.jpeg".replace(" ", "_")
+
+        legenda = (
+            f"🛡️ VALIDAÇÃO DE COMPROVANTE - {base_atual}\n\n"
+            f"👤 Motorista: {motorista}\n"
+            f"📦 AWB: {awb}\n"
+            f"📄 Ref: {num_ref if num_ref else 'N/A'}\n"
+            f"🧑 Cliente: {nome_cli}\n"
+            f"📞 Telefone: {telefone}\n"
+            f"🏷️ Produto: {produto}\n"
+            f"⏰ Prazo: {prazo_texto}\n"
+            f"📁 Arquivo: {nome_img}\n\n"
+            f"🔎 Confira o print acima e escolha uma ação:"
+        )
+        if len(legenda) > 1000:
+            legenda = legenda[:997] + "..."
+
+        reply_markup = {
+            "inline_keyboard": [
+                [{"text": "✅ Aprovar e Enviar p/ Drive", "callback_data": f"acarea_apr|{base_atual}|{awb}"}],
+                [{"text": "❌ Reprovar", "callback_data": f"acarea_rep|{base_atual}|{awb}"}],
+            ]
+        }
+
+        bytes_imagem = arquivo_foto.getvalue()
+        mimetype = arquivo_foto.type or "image/jpeg"
+        url_api = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendPhoto"
+
+        resposta = requests.post(
+            url_api,
+            data={
+                "chat_id": str(TELEGRAM_CHAT_ID),
+                "caption": legenda,
+                "reply_markup": json.dumps(reply_markup),
+            },
+            files={"photo": (nome_img, bytes_imagem, mimetype)},
+            timeout=30,
+        )
+
+        try:
+            dados_resp = resposta.json()
+        except ValueError:
+            st.error(f"Erro ao enviar para validação no Telegram (HTTP {resposta.status_code}).")
+            return False
+
+        if resposta.status_code == 200 and dados_resp.get("ok"):
+            return True
+
+        st.error(f"Erro no Telegram ao enviar para validação: {dados_resp.get('description', resposta.text[:200])}")
+        return False
+    except Exception as e:
+        st.error(f"Erro de conexão ao enviar comprovante para validação: {e}")
+        return False
 
 @st.cache_data(ttl=60)
 def carregar_dados_base(nome_aba):
@@ -245,11 +332,17 @@ if menu == "📷 Portal do Motorista":
 
                             if foto:
                                 if st.button(f"Confirmar Envio da Foto {row['AWB']}", key=f"btn_{row['AWB']}"):
-                                    with st.spinner("Enviando para a base..."):
-                                        nome_img = f"{base_atual}_{row['AWB']}_{row['Nome']}.jpeg".replace(" ", "_")
-                                        file_id = upload_para_drive(foto, nome_img)
-                                        if file_id:
-                                            st.success("✅ Foto salva com sucesso no Google Drive!")
+                                    with st.spinner("Enviando comprovante para validação da base..."):
+                                        enviado = enviar_comprovante_para_validacao(
+                                            foto,
+                                            base_atual,
+                                            row,
+                                            mot_selecionado,
+                                            prazo_texto,
+                                            num_ref,
+                                        )
+                                        if enviado:
+                                            st.success("📨 Comprovante enviado para validação da base! Assim que aprovado, será salvo no Google Drive.")
                                             st.balloons()
 
                             st.markdown("---")

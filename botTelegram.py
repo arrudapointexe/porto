@@ -1,7 +1,11 @@
 import telebot
+from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 import subprocess
 import sys
 import os
+import base64
+import urllib.parse
+import requests
 from playwright.sync_api import sync_playwright
 import re
 from dotenv import load_dotenv
@@ -35,6 +39,208 @@ from ranking_entregas import rotina_ranking_entregas
 
 TOKEN = os.getenv('TELEGRAM_BOT_TOKEN')
 bot = telebot.TeleBot(TOKEN)
+
+URL_WEBHOOK_DRIVE_PADRAO = "https://script.google.com/macros/s/AKfycbxxI0is8bSiwhlLl17qWrKB2X2Q5wuEqdrsBaahqFhNzV5gmW1j_0toMLPVB_xmP4eU/exec"
+URL_WEBHOOK_DRIVE = (os.getenv("URL_WEBHOOK_DRIVE") or URL_WEBHOOK_DRIVE_PADRAO).strip().strip('"').strip("'")
+if "AKfycbw5jfWjFhxEatj1JhrZlPbs_0H5grj7F7zBZJjdLAZ9K7gyM2R1M_IY1OhkxccuS0FF" in URL_WEBHOOK_DRIVE:
+    URL_WEBHOOK_DRIVE = URL_WEBHOOK_DRIVE_PADRAO
+URL_SITE_ACAREACAO = (os.getenv("URL_SITE") or "https://imileacarea.streamlit.app").strip().rstrip("/")
+
+_validacoes_lock = threading.Lock()
+_validacoes_em_andamento = set()
+
+
+def _extrair_campos_legenda_validacao(caption):
+    campos = {}
+    for linha in str(caption or "").splitlines():
+        linha_s = linha.strip()
+        if linha_s.startswith("👤 Motorista:"):
+            campos["motorista"] = linha_s.split(":", 1)[1].strip()
+        elif linha_s.startswith("📦 AWB:"):
+            campos["awb"] = linha_s.split(":", 1)[1].strip()
+        elif linha_s.startswith("📄 Ref:"):
+            campos["ref"] = linha_s.split(":", 1)[1].strip()
+        elif linha_s.startswith("🧑 Cliente:"):
+            campos["cliente"] = linha_s.split(":", 1)[1].strip()
+        elif linha_s.startswith("📞 Telefone:"):
+            campos["telefone"] = linha_s.split(":", 1)[1].strip()
+        elif linha_s.startswith("🏷️ Produto:"):
+            campos["produto"] = linha_s.split(":", 1)[1].strip()
+        elif linha_s.startswith("⏰ Prazo:"):
+            campos["prazo"] = linha_s.split(":", 1)[1].strip()
+        elif linha_s.startswith("📁 Arquivo:"):
+            campos["arquivo"] = linha_s.split(":", 1)[1].strip()
+    return campos
+
+
+def _base_legenda_sem_status(caption):
+    linhas = []
+    for linha in str(caption or "").splitlines():
+        l_strip = linha.strip()
+        if (
+            l_strip.startswith("🔎 Confira o print")
+            or l_strip.startswith("⏳ ")
+            or l_strip.startswith("✅ APROVADO")
+            or l_strip.startswith("❌ REPROVADO")
+            or l_strip.startswith("⚠️ Falha ao enviar")
+        ):
+            continue
+        linhas.append(linha)
+    return "\n".join(linhas).rstrip()
+
+
+def _primeiro_nome_motorista(mot_completo):
+    nome_limpo = re.sub(r'\(.*?\)', '', str(mot_completo or "")).strip()
+    nome_limpo = nome_limpo.split('-')[0].strip()
+    primeiro = nome_limpo.split(' ')[0].strip() if nome_limpo else ""
+    return primeiro.title() if primeiro else "Motorista"
+
+
+def _upload_bytes_para_drive(img_bytes, nome_arquivo, mimetype="image/jpeg"):
+    try:
+        payload = {
+            "filename": nome_arquivo,
+            "mimetype": mimetype,
+            "base64": base64.b64encode(img_bytes).decode("utf-8"),
+        }
+        resp = requests.post(URL_WEBHOOK_DRIVE, json=payload, timeout=45)
+        try:
+            dados = resp.json()
+        except ValueError:
+            return False, f"Resposta inválida do Drive (HTTP {resp.status_code})"
+
+        if dados.get("status") == "success":
+            return True, dados.get("url") or dados.get("id") or ""
+        return False, str(dados.get("message") or "Erro desconhecido no Drive")
+    except Exception as e:
+        return False, str(e)
+
+
+def _montar_url_whatsapp_reprovacao(base_sigla, awb, campos):
+    primeiro_nome = _primeiro_nome_motorista(campos.get("motorista", ""))
+    cliente = campos.get("cliente", "N/A")
+    ref_val = campos.get("ref", "")
+    prazo = campos.get("prazo", "N/A")
+    linha_ref = f"📄 *Nº de Referência:* {ref_val}\n" if ref_val and ref_val.upper() != "N/A" else ""
+
+    texto = (
+        f"⚠️ *Comprovante de Acareação Recusado* ⚠️\n\n"
+        f"Olá {primeiro_nome}! O comprovante enviado para o pacote abaixo *não foi aprovado* na validação da base e precisa ser reenviado:\n\n"
+        f"📦 *Código:* {awb}\n"
+        f"{linha_ref}"
+        f"🧑 *Cliente:* {cliente}\n"
+        f"⏰ *Prazo:* {prazo}\n\n"
+        f"Por favor, envie um novo comprovante correto pelo portal:\n"
+        f"🌐 {URL_SITE_ACAREACAO}/?base={base_sigla}\n\n"
+        f"*Regras obrigatórias:*\n"
+        f"1️⃣ *Print do WhatsApp:* conversa confirmando o recebimento (código do pedido, nome e telefone igual ao sistema, contato NÃO salvo na agenda).\n"
+        f"2️⃣ *Protocolo Escrito:* preenchido corretamente + foto da folha e foto com a fachada atrás."
+    )
+    return f"https://wa.me/?text={urllib.parse.quote(texto, safe='*:/(),.-_~')}", primeiro_nome
+
+
+@bot.callback_query_handler(func=lambda call: bool(call.data) and call.data.startswith(("acarea_apr|", "acarea_rep|")))
+def handle_validacao_comprovante(call):
+    partes = call.data.split("|", 2)
+    if len(partes) < 3:
+        bot.answer_callback_query(call.id, "Dados inválidos no botão.")
+        return
+
+    acao, base_sigla, awb = partes[0], partes[1], partes[2]
+    chat_id = call.message.chat.id
+    msg_id = call.message.message_id
+    legenda_atual = call.message.caption or ""
+    campos = _extrair_campos_legenda_validacao(legenda_atual)
+    legenda_base = _base_legenda_sem_status(legenda_atual)
+
+    chave_msg = (chat_id, msg_id)
+    with _validacoes_lock:
+        if chave_msg in _validacoes_em_andamento:
+            bot.answer_callback_query(call.id, "⏳ Já estou processando este comprovante...")
+            return
+        _validacoes_em_andamento.add(chave_msg)
+
+    try:
+        if acao == "acarea_apr":
+            bot.answer_callback_query(call.id, "⏳ Enviando comprovante para o Google Drive...")
+            try:
+                bot.edit_message_caption(
+                    caption=f"{legenda_base}\n\n⏳ Enviando foto para o Google Drive..."[:1024],
+                    chat_id=chat_id,
+                    message_id=msg_id,
+                    reply_markup=None,
+                )
+            except Exception:
+                pass
+
+            if not call.message.photo:
+                raise RuntimeError("Nenhuma imagem encontrada nesta mensagem.")
+
+            file_id = call.message.photo[-1].file_id
+            file_info = bot.get_file(file_id)
+            img_bytes = bot.download_file(file_info.file_path)
+
+            nome_arquivo = campos.get("arquivo") or f"{base_sigla}_{awb}_{campos.get('cliente', 'Cliente')}.jpeg".replace(" ", "_")
+            nome_arquivo = re.sub(r'[\\/:*?"<>|\r\n]+', '_', nome_arquivo)
+
+            ok, retorno = _upload_bytes_para_drive(img_bytes, nome_arquivo, mimetype="image/jpeg")
+            if ok:
+                markup_ok = None
+                if isinstance(retorno, str) and retorno.startswith("http"):
+                    markup_ok = InlineKeyboardMarkup(row_width=1)
+                    markup_ok.add(InlineKeyboardButton(text="📂 Ver foto no Google Drive", url=retorno))
+
+                nova_legenda = f"{legenda_base}\n\n✅ APROVADO E SALVO NO GOOGLE DRIVE!"[:1024]
+                bot.edit_message_caption(
+                    caption=nova_legenda,
+                    chat_id=chat_id,
+                    message_id=msg_id,
+                    reply_markup=markup_ok,
+                )
+            else:
+                markup_retry = InlineKeyboardMarkup(row_width=1)
+                markup_retry.add(InlineKeyboardButton(text="✅ Aprovar e Enviar p/ Drive", callback_data=f"acarea_apr|{base_sigla}|{awb}"))
+                markup_retry.add(InlineKeyboardButton(text="❌ Reprovar", callback_data=f"acarea_rep|{base_sigla}|{awb}"))
+                nova_legenda = f"{legenda_base}\n\n⚠️ Falha ao enviar ao Drive: {retorno}"[:1024]
+                bot.edit_message_caption(
+                    caption=nova_legenda,
+                    chat_id=chat_id,
+                    message_id=msg_id,
+                    reply_markup=markup_retry,
+                )
+
+        elif acao == "acarea_rep":
+            bot.answer_callback_query(call.id, "❌ Comprovante reprovado.")
+            url_wpp, primeiro_nome = _montar_url_whatsapp_reprovacao(base_sigla, awb, campos)
+
+            markup_rep = InlineKeyboardMarkup(row_width=1)
+            markup_rep.add(InlineKeyboardButton(text=f"📲 Cobrar novo print ({primeiro_nome})", url=url_wpp))
+            markup_rep.add(InlineKeyboardButton(text="↩️ Desfazer e Aprovar p/ Drive", callback_data=f"acarea_apr|{base_sigla}|{awb}"))
+
+            nova_legenda = f"{legenda_base}\n\n❌ REPROVADO — Não enviado ao Drive."[:1024]
+            bot.edit_message_caption(
+                caption=nova_legenda,
+                chat_id=chat_id,
+                message_id=msg_id,
+                reply_markup=markup_rep,
+            )
+    except Exception as e:
+        print(f"[Validação] Erro ao processar callback {call.data}: {e}")
+        try:
+            markup_err = InlineKeyboardMarkup(row_width=1)
+            markup_err.add(InlineKeyboardButton(text="✅ Aprovar e Enviar p/ Drive", callback_data=f"acarea_apr|{base_sigla}|{awb}"))
+            markup_err.add(InlineKeyboardButton(text="❌ Reprovar", callback_data=f"acarea_rep|{base_sigla}|{awb}"))
+            bot.edit_message_caption(
+                caption=f"{legenda_base}\n\n⚠️ Falha ao enviar ao Drive: {e}"[:1024],
+                chat_id=chat_id,
+                message_id=msg_id,
+                reply_markup=markup_err,
+            )
+        except Exception:
+            pass
+    finally:
+        with _validacoes_lock:
+            _validacoes_em_andamento.discard(chave_msg)
 
 #sla e lat
 def executar_fluxo_sla(sigla, usuario, senha, chat_id):
@@ -672,7 +878,7 @@ def relogio_do_bot():
         schedule.run_pending()
         time.sleep(10)
 
-# Configurando os horários fixos
+# Configurando os horários fixos (DESATIVADOS para manter o bot focado em Acareações e Aprovação de Fotos)
 #schedule.every().day.at("08:00").do(rotina_automatica_acareacoes)
 #schedule.every().day.at("10:00").do(rotina_automatica_acareacoes)
 #schedule.every().day.at("12:00").do(rotina_automatica_acareacoes)
@@ -681,24 +887,24 @@ def relogio_do_bot():
 #schedule.every().day.at("18:00").do(rotina_automatica_acareacoes)
 #schedule.every().day.at("20:00").do(rotina_automatica_acareacoes)
 
-schedule.every().day.at("12:00").do(rotina_automatica_sla)
-schedule.every().day.at("15:00").do(rotina_automatica_sla)
-schedule.every().day.at("18:00").do(rotina_automatica_sla)
-schedule.every().day.at("21:00").do(rotina_automatica_sla)
+#schedule.every().day.at("12:00").do(rotina_automatica_sla)
+#schedule.every().day.at("15:00").do(rotina_automatica_sla)
+#schedule.every().day.at("18:00").do(rotina_automatica_sla)
+#schedule.every().day.at("21:00").do(rotina_automatica_sla)
 
-horarios_vencimentos = ["12:00", "13:30", "15:00", "16:30", "18:00", "19:30", "21:00"]
-for hr in horarios_vencimentos:
-    schedule.every().day.at(hr).do(rotina_automatica_vencimentos_shopee)
+#horarios_vencimentos = ["12:00", "13:30", "15:00", "16:30", "18:00", "19:30", "21:00"]
+#for hr in horarios_vencimentos:
+#    schedule.every().day.at(hr).do(rotina_automatica_vencimentos_shopee)
 
-schedule.every(20).minutes.do(rotina_automatica_atualizar_latencia_20m)
+#schedule.every(20).minutes.do(rotina_automatica_atualizar_latencia_20m)
 
 
 # ==============================================================
 # INICIALIZAÇÃO (SEMPRE AQUI NO FINAL)
 # ==============================================================
-threading.Thread(target=relogio_do_bot, daemon=True).start()
-print("⏰ Relógio interno ativado! Rotinas agendadas.")
-print("🤖 Bot iniciado e aguardando comandos manuais...")
+# threading.Thread(target=relogio_do_bot, daemon=True).start()
+print("🔕 Rotinas automáticas desativadas (modo limpo: Acareações + Aprovação de Fotos).")
+print("🤖 Bot iniciado e aguardando comandos manuais e validações...")
 
 try:
     bot.remove_webhook()
