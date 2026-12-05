@@ -796,16 +796,22 @@ def rotina_automatica_sla():
     except Exception as e:
         bot.send_message(CHAT_ID_ALVO, f"❌ Erro na consulta automática da Shopee: {e}")
 
+_latencia_lock = threading.Lock()
+
 def rotina_automatica_atualizar_latencia_20m():
+    if not _latencia_lock.acquire(blocking=False):
+        print("⏳ Atualização de latência anterior ainda em andamento; pulando ciclo de 15m.")
+        return
+
     def _run():
         try:
             from atualizar_latencia_imile import main as atualizar_latencia
             atualizar_latencia()
-
         except Exception as e:
-            bot.send_message(CHAT_ID_ALVO, f"❌ Erro na atualização de latência (20m): {e}")
-            
-    import threading
+            bot.send_message(CHAT_ID_ALVO, f"❌ Erro na atualização de latência (15m): {e}")
+        finally:
+            _latencia_lock.release()
+
     threading.Thread(target=_run, daemon=True).start()
 
 def rotina_automatica_vencimentos_shopee():
@@ -896,14 +902,14 @@ def relogio_do_bot():
 #for hr in horarios_vencimentos:
 #    schedule.every().day.at(hr).do(rotina_automatica_vencimentos_shopee)
 
-#schedule.every(20).minutes.do(rotina_automatica_atualizar_latencia_20m)
+schedule.every(15).minutes.do(rotina_automatica_atualizar_latencia_20m)
 
 
 # ==============================================================
 # INICIALIZAÇÃO (SEMPRE AQUI NO FINAL)
 # ==============================================================
-# threading.Thread(target=relogio_do_bot, daemon=True).start()
-print("🔕 Rotinas automáticas desativadas (modo limpo: Acareações + Aprovação de Fotos).")
+threading.Thread(target=relogio_do_bot, daemon=True).start()
+print("⏰ Atualizador automático de latência ativado (a cada 15 minutos). Demais rotinas automáticas seguem desativadas.")
 print("🤖 Bot iniciado e aguardando comandos manuais e validações...")
 
 try:
