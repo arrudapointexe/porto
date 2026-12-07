@@ -43,6 +43,21 @@ def eh_subtipo_ignorado(valor) -> bool:
     return bool(re.search(r"tt\s*bra\s*(prioridades|inquiry\s*[-–—]?\s*priorit)", texto, re.IGNORECASE))
 
 
+VALORES_RESPOSTA_VAZIA = {"", "-", "--", "—", "–", "n/a", "none", "null", "nan"}
+
+
+def eh_ticket_ja_respondido(conteudo_resposta) -> bool:
+    """
+    Retorna True quando a coluna 'Latest Reply Content' / 'Conteúdo da Resposta Última'
+    já tem conteúdo (resposta enviada ou 'TikTok proactively closed the ticket').
+    Retorna False quando está vazia ou apenas com '-' (ainda precisa responder).
+    """
+    texto = re.sub(r"\s+", " ", str(conteudo_resposta or "").strip())
+    if texto.lower() in VALORES_RESPOSTA_VAZIA:
+        return False
+    return True
+
+
 def normalizar_codigo(codigo):
     return str(codigo or "").strip().replace(" ", "")
 
@@ -485,8 +500,10 @@ def rodar_automacao_acareacao(sigla, usuario, senha, bot=None, chat_id=None, mod
             page.wait_for_timeout(8000)
 
             # BUSCA DE CÓDIGOS EM PROCESSING
-            log("Buscando códigos em Processing...")
+            log("Buscando códigos em Processing (ignorando já respondidos/fechados pelo TikTok)...")
             codigos_prazos = []
+            total_linhas_lidas_tabela = 0
+            coluna_resposta_encontrada = None
             for index, frame in enumerate(page.frames):
                 try:
                     if "Ticket" in frame.content() or "ticket" in frame.content() or "Reclama" in frame.content() or "AWB" in frame.content():
@@ -494,16 +511,36 @@ def rodar_automacao_acareacao(sigla, usuario, senha, bot=None, chat_id=None, mod
                             try {
                                 const itens = [];
                                 const rows = document.querySelectorAll("tbody tr");
-                                const headers = Array.from(document.querySelectorAll("thead th")).map(h => h.textContent.trim());
+                                const headers = Array.from(document.querySelectorAll("thead th")).map(h => {
+                                    const txt = (h.textContent || "").trim();
+                                    const title = (h.getAttribute("title") || "").trim();
+                                    return (title && title.length > txt.length) ? title : txt;
+                                });
 
                                 const awbIndex = headers.findIndex(h => h.includes("Related AWB") || h.includes("Waybill") || h.includes("AWB"));
                                 const prazoIndex = headers.findIndex(h => h.includes("Deadline Process Time") || h.includes("Prazo"));
                                 const statusIndex = headers.findIndex(h => h.includes("Handling Status") || h.includes("Status") || h.includes("Estado"));
                                 const subTypeIndex = headers.findIndex(h => h.includes("Ticket Sub Type") || h.includes("Sub Type") || h.includes("Subtipo"));
+                                const replyIndex = headers.findIndex(h => {
+                                    const hl = h.toLowerCase();
+                                    return (
+                                        hl.includes("latest reply content") ||
+                                        hl.includes("last reply content") ||
+                                        hl.includes("reply content") ||
+                                        hl.includes("conteúdo da resposta") ||
+                                        hl.includes("conteudo da resposta") ||
+                                        hl.includes("conteúdo da última resposta") ||
+                                        hl.includes("conteudo da ultima resposta") ||
+                                        hl.includes("última resposta") ||
+                                        hl.includes("ultima resposta")
+                                    );
+                                });
 
+                                let totalLinhas = 0;
                                 rows.forEach(row => {
                                     const cells = Array.from(row.querySelectorAll("td"));
                                     if (!cells || cells.length === 0) return;
+                                    totalLinhas++;
 
                                     let status = "";
                                     if (statusIndex >= 0 && cells[statusIndex]) {
@@ -517,6 +554,7 @@ def rodar_automacao_acareacao(sigla, usuario, senha, bot=None, chat_id=None, mod
                                         let codigo = "";
                                         let prazo = "N/A";
                                         let sub_tipo = "N/A";
+                                        let ultima_resposta = "";
 
                                         if (awbIndex >= 0 && cells[awbIndex]) {
                                             codigo = cells[awbIndex].textContent.trim();
@@ -536,31 +574,52 @@ def rodar_automacao_acareacao(sigla, usuario, senha, bot=None, chat_id=None, mod
                                             sub_tipo = cells[subTypeIndex].textContent.trim();
                                         }
 
-                                        if (codigo) itens.push({ codigo, prazo, sub_tipo });
+                                        if (replyIndex >= 0 && cells[replyIndex]) {
+                                            ultima_resposta = (cells[replyIndex].textContent || "").trim();
+                                        }
+
+                                        if (codigo) itens.push({ codigo, prazo, sub_tipo, ultima_resposta });
                                     }
                                 });
-                                return { sucesso: true, itens: itens };
+                                return {
+                                    sucesso: true,
+                                    itens: itens,
+                                    total_linhas: totalLinhas,
+                                    reply_header: replyIndex >= 0 ? headers[replyIndex] : null
+                                };
                             } catch(e) {
                                 return { sucesso: false, error: e.message };
                             }
                         }''')
                         if res and res.get('sucesso'): 
                             codigos_prazos.extend(res.get('itens', []))
+                            total_linhas_lidas_tabela += int(res.get('total_linhas', 0) or 0)
+                            if res.get('reply_header'):
+                                coluna_resposta_encontrada = res.get('reply_header')
                         elif res and not res.get('sucesso'):
                             log(f"⚠️ Erro ao extrair dados no JS: {res.get('error')}")
                 except: continue
 
+            if coluna_resposta_encontrada:
+                print(f"[{sigla}] Coluna de última resposta detectada: '{coluna_resposta_encontrada}'")
+
             codigos_map = {}
+            ignorados_respondidos = 0
             for item in codigos_prazos:
                 if eh_subtipo_ignorado(item.get('sub_tipo', '')):
+                    continue
+                if eh_ticket_ja_respondido(item.get('ultima_resposta', '')):
+                    ignorados_respondidos += 1
                     continue
                 codigo = str(item.get('codigo', '')).strip()
                 if codigo: codigos_map[codigo] = item
 
             codigos_finais = list(codigos_map.values())
-            log(f"Total de códigos Processing capturados: {len(codigos_finais)}")
+            log(f"Total de códigos Processing sem resposta: {len(codigos_finais)} (ignorados já respondidos/fechados: {ignorados_respondidos})")
 
             if modo_incremental:
+                planilha = None
+                linhas_existentes = []
                 try:
                     cliente = get_gspread_client()
                     planilha_mestre = cliente.open(NOME_PLANILHA)
@@ -569,7 +628,8 @@ def rodar_automacao_acareacao(sigla, usuario, senha, bot=None, chat_id=None, mod
                     except gspread.exceptions.WorksheetNotFound:
                         planilha = planilha_mestre.add_worksheet(title=sigla, rows="1000", cols="20")
 
-                    awbs_existentes = extrair_awbs_da_planilha(planilha.get_all_values())
+                    linhas_existentes = planilha.get_all_values()
+                    awbs_existentes = extrair_awbs_da_planilha(linhas_existentes)
                 except Exception as e:
                     log(f"Não foi possível consultar a planilha para filtrar itens já existentes: {e}")
                     awbs_existentes = set()
@@ -579,6 +639,15 @@ def rodar_automacao_acareacao(sigla, usuario, senha, bot=None, chat_id=None, mod
                 log(f"Códigos novos para detalhar após checagem na planilha: {len(codigos_finais)}")
 
                 if not codigos_finais:
+                    awbs_resolvidos = awbs_existentes - awbs_ativos
+                    if planilha is not None and linhas_existentes and awbs_resolvidos and total_linhas_lidas_tabela > 0:
+                        try:
+                            linhas_limpas = remover_awbs_ausentes_da_planilha(linhas_existentes, awbs_ativos)
+                            planilha.clear()
+                            planilha.update('A1', linhas_limpas)
+                            log(f"🧹 {len(awbs_resolvidos)} acareação(ões) já respondida(s)/fechada(s) removida(s) da planilha {sigla}.")
+                        except Exception as e_limpa:
+                            log(f"⚠️ Não foi possível remover itens respondidos da planilha: {e_limpa}")
                     log("Nenhum código novo para detalhar. Finalizando sem gastar descriptografia adicional...")
                     browser.close()
                     return None
@@ -803,6 +872,17 @@ def rodar_automacao_acareacao(sigla, usuario, senha, bot=None, chat_id=None, mod
                 
                 return nome_arquivo
             else:
+                if total_linhas_lidas_tabela > 0 and not awbs_ativos:
+                    try:
+                        cliente = get_gspread_client()
+                        planilha = cliente.open(NOME_PLANILHA).worksheet(sigla)
+                        linhas_existentes = planilha.get_all_values()
+                        if len(linhas_existentes) > 1:
+                            planilha.clear()
+                            planilha.update('A1', [linhas_existentes[0]])
+                            log(f"🧹 Todas as acareações da base {sigla} já foram respondidas/fechadas. Planilha limpa!")
+                    except Exception as e_limpa:
+                        log(f"⚠️ Não foi possível limpar planilha {sigla}: {e_limpa}")
                 return None
 
         except Exception as e:

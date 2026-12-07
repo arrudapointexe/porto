@@ -1,6 +1,7 @@
 import unittest
 
 from acareacoes import (
+    eh_ticket_ja_respondido,
     extrair_awbs_da_planilha,
     filtrar_itens_novos,
     remover_awbs_ausentes_da_planilha,
@@ -68,6 +69,20 @@ class TestAcareacoes(unittest.TestCase):
             ["1111111111111", "João", "OK"],
             ["3333333333333", "Ana", "OK"],
         ])
+
+    def test_identifica_ticket_ja_respondido_ou_fechado_pelo_tiktok(self):
+        # Pendentes (devem continuar sendo puxados)
+        self.assertFalse(eh_ticket_ja_respondido("-"))
+        self.assertFalse(eh_ticket_ja_respondido("  -  "))
+        self.assertFalse(eh_ticket_ja_respondido(""))
+        self.assertFalse(eh_ticket_ja_respondido(None))
+        self.assertFalse(eh_ticket_ja_respondido("—"))
+        self.assertFalse(eh_ticket_ja_respondido("N/A"))
+
+        # Já respondidos ou fechados proativamente pelo TikTok (devem ser ignorados)
+        self.assertTrue(eh_ticket_ja_respondido("TikTok proactively closed the ticket"))
+        self.assertTrue(eh_ticket_ja_respondido("Prezado(a) cliente, lamentamos o ocorrido..."))
+        self.assertTrue(eh_ticket_ja_respondido("Comprovante anexado"))
 
 
 if __name__ == "__main__":
