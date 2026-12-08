@@ -78,6 +78,8 @@ class TestAcareacoes(unittest.TestCase):
         self.assertFalse(eh_ticket_ja_respondido(None))
         self.assertFalse(eh_ticket_ja_respondido("—"))
         self.assertFalse(eh_ticket_ja_respondido("N/A"))
+        self.assertFalse(eh_ticket_ja_respondido("Tiktok Update content"))
+        self.assertFalse(eh_ticket_ja_respondido("TikTok Update content: buyer updated info"))
 
         # Já respondidos ou fechados proativamente pelo TikTok (devem ser ignorados)
         self.assertTrue(eh_ticket_ja_respondido("TikTok proactively closed the ticket"))

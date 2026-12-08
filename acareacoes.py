@@ -50,10 +50,14 @@ def eh_ticket_ja_respondido(conteudo_resposta) -> bool:
     """
     Retorna True quando a coluna 'Latest Reply Content' / 'Conteúdo da Resposta Última'
     já tem conteúdo (resposta enviada ou 'TikTok proactively closed the ticket').
-    Retorna False quando está vazia ou apenas com '-' (ainda precisa responder).
+    Retorna False quando está vazia, apenas com '-' ou contém apenas atualização
+    do ticket ('TikTok Update content'), indicando que ainda precisa responder.
     """
     texto = re.sub(r"\s+", " ", str(conteudo_resposta or "").strip())
-    if texto.lower() in VALORES_RESPOSTA_VAZIA:
+    texto_lower = texto.lower()
+    if texto_lower in VALORES_RESPOSTA_VAZIA:
+        return False
+    if "tiktok update content" in texto_lower:
         return False
     return True
 
