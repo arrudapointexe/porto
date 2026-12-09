@@ -152,8 +152,30 @@ def login_imile(page, usuario, senha, timeout_2fa=180):
     print("Login na iMile realizado com sucesso.")
 
 
+ALIASES_BASE_IMILE = {
+    "SNB": ["SNB", "SBN"],
+    "SBN": ["SBN", "SNB"],
+}
+
+
+def _padrao_base_imile(sigla_alvo: str):
+    siglas = ALIASES_BASE_IMILE.get(sigla_alvo.upper(), [sigla_alvo.upper()])
+    grupo = "|".join(re.escape(s) for s in siglas)
+    return re.compile(rf"DS\s+(?:{grupo})\s*\|\s*BRA", re.IGNORECASE)
+
+
 def _ler_base_atual_topo(page) -> str:
     """Lê o texto do seletor de base no topo da tela (ex: 'DS JML | BRA')."""
+    try:
+        loc = page.locator(
+            '.ProTopbar-ActionItem-text',
+            has_text=re.compile(r"DS\s+[A-Z0-9]{2,5}\s*\|\s*BRA", re.IGNORECASE),
+        ).first
+        if loc.is_visible(timeout=1500):
+            return (loc.inner_text() or "").strip()
+    except Exception:
+        pass
+
     try:
         return page.evaluate(r'''() => {
             const regex = /DS\s+[A-Z0-9]{2,5}\s*\|\s*BRA/i;
@@ -175,36 +197,37 @@ def _ler_base_atual_topo(page) -> str:
 
 
 def _clicar_seletor_base_topo(page) -> bool:
-    """Clica no dropdown de troca de base no cabeçalho (ex: 'DS JML | BRA')."""
+    """Abre o dropdown de troca de base no cabeçalho (ex: 'DS JML | BRA') com clique real de mouse."""
+    regex_qualquer_base = re.compile(r"DS\s+[A-Z0-9]{2,5}\s*\|\s*BRA", re.IGNORECASE)
+
+    # Se o dropdown já estiver aberto, não clica novamente para não fechá-lo
     try:
-        clicou = page.evaluate(r'''() => {
-            const regex = /DS\s+[A-Z0-9]{2,5}\s*\|\s*BRA/i;
-            const candidates = Array.from(document.querySelectorAll('div, span, button, a'));
-            let alvo = null;
-            for (const el of candidates) {
-                const txt = (el.innerText || '').trim();
-                if (!txt || txt.length > 40 || !regex.test(txt)) continue;
-                const rect = el.getBoundingClientRect();
-                if (rect.width <= 0 || rect.height <= 0 || rect.top < 0 || rect.top > 110) continue;
-                if (!alvo || txt.length <= alvo.txt.length) {
-                    alvo = { el, txt };
-                }
-            }
-            if (alvo) {
-                alvo.el.click();
-                return true;
-            }
-            return false;
-        }''')
-        if clicou:
+        if page.locator('li[role="menuitem"]', has_text=regex_qualquer_base).first.is_visible(timeout=500):
             return True
     except Exception:
         pass
 
     try:
-        loc = page.get_by_text(re.compile(r"DS\s+[A-Z0-9]{2,5}\s*\|\s*BRA", re.IGNORECASE)).first
+        loc = page.locator('.ProTopbar-ActionItem-text', has_text=regex_qualquer_base).first
         if loc.is_visible(timeout=3000):
-            loc.click(force=True)
+            # Move o mouse para longe primeiro para resetar estado de hover/popover do MUI
+            page.mouse.move(10, 10)
+            page.wait_for_timeout(300)
+            box = loc.bounding_box()
+            if box:
+                page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+            else:
+                loc.click()
+            return True
+    except Exception:
+        pass
+
+    try:
+        loc = page.get_by_text(regex_qualquer_base).first
+        if loc.is_visible(timeout=3000):
+            page.mouse.move(10, 10)
+            page.wait_for_timeout(300)
+            loc.click()
             return True
     except Exception:
         pass
@@ -214,7 +237,7 @@ def _clicar_seletor_base_topo(page) -> bool:
 def trocar_base_imile(page, sigla):
     """
     Troca a base ativa no topo do portal ds.imile.com (ex.: 'DS ITR | BRA',
-    'DS JML | BRA', 'DS SNB | BRA') sem precisar refazer login.
+    'DS JML | BRA', 'DS SBN | BRA') sem precisar refazer login.
     """
     sigla_alvo = str(sigla or "").strip().upper()
     if not sigla_alvo:
@@ -234,7 +257,7 @@ def trocar_base_imile(page, sigla):
 
     _fechar_popups_imile(page)
 
-    padrao_alvo = re.compile(rf"DS\s+{re.escape(sigla_alvo)}\s*\|\s*BRA", re.IGNORECASE)
+    padrao_alvo = _padrao_base_imile(sigla_alvo)
 
     # Aguarda o seletor de base aparecer no cabeçalho
     base_atual = ""
@@ -245,7 +268,6 @@ def trocar_base_imile(page, sigla):
         page.wait_for_timeout(1000)
 
     if not base_atual:
-        # Tenta voltar para a Home do DS se alguma tela interna ocultou o cabeçalho
         page.goto("https://ds.imile.com/", wait_until="domcontentloaded")
         page.wait_for_timeout(4000)
         _fechar_popups_imile(page)
@@ -255,7 +277,7 @@ def trocar_base_imile(page, sigla):
         print(f"[{sigla_alvo}] ✅ Base já selecionada no topo: {base_atual}")
         return
 
-    print(f"[{sigla_alvo}] 🔄 Trocando base ativa ('{base_atual or 'desconhecida'}' -> 'DS {sigla_alvo} | BRA')...")
+    print(f"[{sigla_alvo}] 🔄 Trocando base ativa ('{base_atual or 'desconhecida'}' -> '{sigla_alvo}')...")
 
     for tentativa in range(3):
         if not _clicar_seletor_base_topo(page):
@@ -264,19 +286,17 @@ def trocar_base_imile(page, sigla):
 
         page.wait_for_timeout(1000)
 
-        # Seletores baseados no DOM real da iMile (.ImileSelect-list / li[role="menuitem"] / .ImileMenuItem-primary)
         seletores_opcao = [
             page.locator('li[role="menuitem"]', has_text=padrao_alvo).first,
             page.locator('.ImileSelect-list .ImileMenuItem-primary', has_text=padrao_alvo).first,
             page.locator('.ImileMenuItem-root', has_text=padrao_alvo).first,
-            page.get_by_text(padrao_alvo).last,
         ]
 
         clicou_opcao = False
         for loc in seletores_opcao:
             try:
                 if loc.is_visible(timeout=2000):
-                    loc.click(force=True)
+                    loc.click()
                     clicou_opcao = True
                     break
             except Exception:
@@ -287,12 +307,13 @@ def trocar_base_imile(page, sigla):
             try:
                 campo_busca = page.locator('input[placeholder*="please enter" i], input[placeholder*="digite" i], input[placeholder*="pesquis" i]').first
                 if campo_busca.is_visible(timeout=1500):
-                    campo_busca.fill(f"DS {sigla_alvo}")
+                    termo_busca = ALIASES_BASE_IMILE.get(sigla_alvo, [sigla_alvo])[0]
+                    campo_busca.fill(f"DS {termo_busca}")
                     page.wait_for_timeout(800)
                     for loc in seletores_opcao:
                         try:
                             if loc.is_visible(timeout=2000):
-                                loc.click(force=True)
+                                loc.click()
                                 clicou_opcao = True
                                 break
                         except Exception:
@@ -301,6 +322,15 @@ def trocar_base_imile(page, sigla):
                 pass
 
         if clicou_opcao:
+            # Se aparecer modal de confirmação ao trocar de estação, confirma automaticamente
+            page.wait_for_timeout(800)
+            try:
+                btn_ok = page.locator('button:has-text("Confirm"), button:has-text("OK"), button:has-text("Confirmar")').first
+                if btn_ok.is_visible(timeout=1000):
+                    btn_ok.click()
+            except Exception:
+                pass
+
             # Aguarda o topo atualizar para a nova base
             for _ in range(15):
                 page.wait_for_timeout(1000)
@@ -319,7 +349,7 @@ def trocar_base_imile(page, sigla):
         except Exception:
             pass
 
-    raise RuntimeError(f"Não foi possível trocar para a base 'DS {sigla_alvo} | BRA' no seletor do topo da iMile.")
+    raise RuntimeError(f"Não foi possível trocar para a base '{sigla_alvo}' no seletor do topo da iMile.")
 
 
 def _obter_pagina_cdp(browser):
