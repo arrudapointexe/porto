@@ -20,7 +20,7 @@ if sys.stderr and hasattr(sys.stderr, "reconfigure"):
 from playwright.sync_api import sync_playwright
 import gspread
 from oauth2client.service_account import ServiceAccountCredentials
-from imile_utils import login_imile
+from imile_utils import login_imile, sessao_imile
 from google_utils import get_gspread_client
 
 load_dotenv()
@@ -451,26 +451,13 @@ def rodar_automacao_acareacao(sigla, usuario, senha, bot=None, chat_id=None, mod
     log("Iniciando automação...")
 
     with sync_playwright() as p:
-        # O argumento '--disable-blink-features=AutomationControlled' é a mágica que esconde que é um robô
-        browser = p.chromium.launch(
-            headless=False, 
-            args=["--disable-blink-features=AutomationControlled"]
-        )
-        
-        # 1. CORREÇÃO DA TELA CORTADA: Forçamos 1920x1080 e idioma em Inglês
-        context = browser.new_context(
-            viewport={"width": 1920, "height": 1080},
-            locale="en-US",
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            accept_downloads=True
-        )
-        page = context.new_page()
-
+        sessao = sessao_imile(p, sigla, usuario, senha, headless_fallback=False, viewport_1920=True)
+        sessao_ativa = False
         try:
             log("Acessando o portal...")
-            login_imile(page, usuario, senha)
-            
-           # 3. NAVEGAÇÃO BLINDADA
+            page = sessao.__enter__()
+            sessao_ativa = True
+            # 3. NAVEGAÇÃO BLINDADA
             log("Navegando nos menus: Ticket de reclamação...")
             page.get_by_text(re.compile(r"Service|Atendimento|Serviço", re.IGNORECASE)).first.click(force=True)
             page.wait_for_timeout(1000)
@@ -653,7 +640,6 @@ def rodar_automacao_acareacao(sigla, usuario, senha, bot=None, chat_id=None, mod
                         except Exception as e_limpa:
                             log(f"⚠️ Não foi possível remover itens respondidos da planilha: {e_limpa}")
                     log("Nenhum código novo para detalhar. Finalizando sem gastar descriptografia adicional...")
-                    browser.close()
                     return None
             else:
                 awbs_ativos = {normalizar_codigo(item.get("codigo", "")) for item in codigos_finais}
@@ -893,4 +879,5 @@ def rodar_automacao_acareacao(sigla, usuario, senha, bot=None, chat_id=None, mod
             log(f"❌ Erro crítico: {e}")
             return None
         finally:
-            browser.close()
+            if sessao_ativa:
+                sessao.__exit__(None, None, None)

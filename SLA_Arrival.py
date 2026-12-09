@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from dotenv import load_dotenv
 from playwright.sync_api import sync_playwright
 from bs4 import BeautifulSoup
-from imile_utils import login_imile
+from imile_utils import login_imile, sessao_imile
 from config import ITR_LOC_CITIES, ITR_INT_CITIES, JML_LOC_CITIES, JML_INT_CITIES, BASES_SLA
 
 load_dotenv()
@@ -126,13 +126,12 @@ def baixar_arrival_scan(sigla, usuario, senha):
     arquivo_cache = f"arrival_scan_{sigla}.xlsx"
     
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=False)
-        context = browser.new_context(accept_downloads=True)
-        page = context.new_page()
-        
+        sessao = sessao_imile(p, sigla, usuario, senha, headless_fallback=False)
+        sessao_ativa = False
         try:
-            log(f"[{sigla}] Fazendo login na iMile DS...")
-            login_imile(page, usuario, senha)
+            log(f"[{sigla}] Conectando na iMile DS...")
+            page = sessao.__enter__()
+            sessao_ativa = True
             
             # Remove pop-ups que interceptam cliques
             try:
@@ -228,7 +227,8 @@ def baixar_arrival_scan(sigla, usuario, senha):
             log(f"❌ Erro ao baixar Arrival Scan de {sigla}: {e}")
             return None
         finally:
-            browser.close()
+            if sessao_ativa:
+                sessao.__exit__(None, None, None)
 
 def filtrar_awbs_por_data(arquivo_excel):
     """

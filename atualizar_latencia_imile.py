@@ -11,20 +11,26 @@ from openpyxl import load_workbook
 sys.stdout.reconfigure(encoding='utf-8')
 
 # Carrega as variáveis de ambiente do arquivo .env ANTES de qualquer outra coisa
-load_dotenv()
+DIRETORIO_BASE = os.path.dirname(os.path.abspath(__file__))
+try:
+    os.chdir(DIRETORIO_BASE)
+except Exception:
+    pass
+load_dotenv(os.path.join(DIRETORIO_BASE, ".env"))
 
 # Meus módulos locais, baseados nos seus scripts existentes
-from imile_utils import login_imile
+from imile_utils import login_imile, sessao_imile
 from config import BASES_SLA, ITR_LOC_CITIES, ITR_INT_CITIES, JML_LOC_CITIES, JML_INT_CITIES, SNB_LOC_CITIES, SNB_INT_CITIES
 
 # ==========================================
 # CONFIGURAÇÕES
 # ==========================================
-# Mapeia a sigla da base para o MESMO arquivo de latência final consolidado
+# Mapeia a sigla da base para o MESMO arquivo de latência final consolidado (sempre caminho absoluto em c:\bots)
+CAMINHO_LATENCIA_PADRAO = os.path.join(DIRETORIO_BASE, "latencia_consolidada.xlsx")
 MAPA_ARQUIVOS_LATENCIA = {
-    "JML": "latencia_consolidada.xlsx",
-    "ITR": "latencia_consolidada.xlsx",
-    "SNB": "latencia_consolidada.xlsx"
+    "JML": CAMINHO_LATENCIA_PADRAO,
+    "ITR": CAMINHO_LATENCIA_PADRAO,
+    "SNB": CAMINHO_LATENCIA_PADRAO
 }
 
 # ==========================================
@@ -596,6 +602,9 @@ def consolidar_calcular_e_salvar(lista_dfs, caminho_destino):
         print("WARN: Nenhum dado foi coletado para processar. O arquivo final não será gerado.")
         return
 
+    # Garante sempre salvar dentro de c:\bots\latencia_consolidada.xlsx mesmo se o terminal iniciar em C:\Users\itall
+    caminho_destino = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.path.basename(caminho_destino))
+
     print("\nINFO: Etapa final: Consolidando todos os dados...")
     df_final = pd.concat(lista_dfs, ignore_index=True)
     df_final = adicionar_coluna_abrangencia(df_final)
@@ -690,31 +699,23 @@ def main():
                 print(f"WARN: Credenciais para '{sigla}' não encontradas no .env. Pulando...")
                 continue
 
-            browser = p.chromium.launch(headless=True, args=["--start-maximized"])
-            context = browser.new_context(no_viewport=True, accept_downloads=True)
-            page = context.new_page()
-
             try:
-                login_imile(page, usuario, senha)
-                caminho_temporario = baixar_inventario_imile(page, sigla)
+                with sessao_imile(p, sigla, usuario, senha, headless_fallback=True) as page:
+                    caminho_temporario = baixar_inventario_imile(page, sigla)
 
-                if caminho_temporario:
-                    df_base = preparar_dataframe_base(caminho_temporario, sigla)
-                    if df_base is not None:
-                        df_base = enriquecer_com_destinatario(page, df_base, sigla)
-                        lista_dataframes.append(df_base)
-                else:
-                    print(f"ERROR: Download para a base '{sigla}' falhou.")
+                    if caminho_temporario:
+                        df_base = preparar_dataframe_base(caminho_temporario, sigla)
+                        if df_base is not None:
+                            df_base = enriquecer_com_destinatario(page, df_base, sigla)
+                            lista_dataframes.append(df_base)
+                    else:
+                        print(f"ERROR: Download para a base '{sigla}' falhou.")
 
             except Exception as e:
                 print(f"FATAL: Ocorreu um erro crítico no processamento da base {sigla}: {e}")
-                page.screenshot(path=f"error_{sigla}.png")
-                print(f"INFO: Um print do erro foi salvo como 'error_{sigla}.png'")
 
             finally:
                 print(f"[{sigla}] INFO: Finalizando e limpando...")
-                context.close()
-                browser.close()
                 if caminho_temporario and os.path.exists(caminho_temporario):
                     os.remove(caminho_temporario)
                     print(f"[{sigla}] INFO: Arquivo temporário '{caminho_temporario}' removido.")

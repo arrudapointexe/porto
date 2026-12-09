@@ -5,7 +5,7 @@ from datetime import datetime
 from playwright.sync_api import sync_playwright
 import unicodedata
 
-from imile_utils import login_imile
+from imile_utils import login_imile, sessao_imile
 from config import ITR_LOC_CITIES, ITR_INT_CITIES, JML_LOC_CITIES, JML_INT_CITIES, BACKLOG_FIM_DE_SEMANA, BACKLOG_DIA_DE_SEMANA
 
 # Funções utilitárias
@@ -84,26 +84,21 @@ def baixar_inventario(page, sigla):
 # 1. Rotina Matinal (Criar o BD)
 def atualizar_bd_manha(usuario, senha, sigla):
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True, args=["--start-maximized"])
-        context = browser.new_context(no_viewport=True, accept_downloads=True)
-        page = context.new_page()
         try:
-            print(f"[{sigla}] Atualizando BD matinal...")
-            login_imile(page, usuario, senha)
-            arquivo_bruto = baixar_inventario(page, sigla)
-            if arquivo_bruto and os.path.exists(arquivo_bruto):
-                # Salva o BD definitivo do dia
-                df = pd.read_excel(arquivo_bruto)
-                caminho_bd = f"BD_Inventario_Hoje_{sigla}.xlsx"
-                df.to_excel(caminho_bd, index=False)
-                print(f"[{sigla}] BD Matinal atualizado: {caminho_bd} com {len(df)} pacotes.")
-                os.remove(arquivo_bruto)
-                return True
+            with sessao_imile(p, sigla, usuario, senha, headless_fallback=True) as page:
+                print(f"[{sigla}] Atualizando BD matinal...")
+                arquivo_bruto = baixar_inventario(page, sigla)
+                if arquivo_bruto and os.path.exists(arquivo_bruto):
+                    # Salva o BD definitivo do dia
+                    df = pd.read_excel(arquivo_bruto)
+                    caminho_bd = f"BD_Inventario_Hoje_{sigla}.xlsx"
+                    df.to_excel(caminho_bd, index=False)
+                    print(f"[{sigla}] BD Matinal atualizado: {caminho_bd} com {len(df)} pacotes.")
+                    os.remove(arquivo_bruto)
+                    return True
         except Exception as e:
             print(f"[{sigla}] Erro ao atualizar BD matinal: {e}")
             return False
-        finally:
-            browser.close()
 
 # 2. Rotina de SLA ao longo do dia (Compara BD com Inventário Atual)
 def extrair_e_comparar_sla(usuario, senha, sigla, cidades_loc, cidades_int):
@@ -111,12 +106,13 @@ def extrair_e_comparar_sla(usuario, senha, sigla, cidades_loc, cidades_int):
     if not os.path.exists(caminho_bd):
         return None, f"⚠️ Erro: Banco de dados matinal de {sigla} não encontrado. Por favor, atualize o BD primeiro (/bd_manha)."
     
+    arquivo_atual = None
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True, args=["--start-maximized"])
-        context = browser.new_context(no_viewport=True, accept_downloads=True)
-        page = context.new_page()
+        sessao = sessao_imile(p, sigla, usuario, senha, headless_fallback=True)
+        sessao_ativa = False
         try:
-            login_imile(page, usuario, senha)
+            page = sessao.__enter__()
+            sessao_ativa = True
             arquivo_atual = baixar_inventario(page, sigla)
             
             if not arquivo_atual or not os.path.exists(arquivo_atual):
@@ -204,8 +200,9 @@ def extrair_e_comparar_sla(usuario, senha, sigla, cidades_loc, cidades_int):
         except Exception as e:
             return None, f"⚠️ Erro ao calcular SLA de {sigla}: {e}"
         finally:
-            browser.close()
-            if 'arquivo_atual' in locals() and os.path.exists(arquivo_atual):
+            if sessao_ativa:
+                sessao.__exit__(None, None, None)
+            if arquivo_atual and os.path.exists(arquivo_atual):
                 os.remove(arquivo_atual)
 
 def gerar_imagem_planilha(sigla, pivot_df, page):
@@ -304,11 +301,19 @@ def gerar_imagem_planilha(sigla, pivot_df, page):
     </html>
     """
     path_img = f"Print_Evolucao_SLA_{sigla}.png"
+    page_img = None
     try:
-        page.set_content(html_unico)
-        page.locator("#print-sla").wait_for(state="visible", timeout=10000)
-        page.locator("#print-sla").screenshot(path=path_img)
+        page_img = page.context.new_page()
+        page_img.set_content(html_unico)
+        page_img.locator("#print-sla").wait_for(state="visible", timeout=10000)
+        page_img.locator("#print-sla").screenshot(path=path_img)
         return path_img
     except Exception as e:
         print(f"Erro ao gerar imagem: {e}")
         return None
+    finally:
+        if page_img:
+            try:
+                page_img.close()
+            except Exception:
+                pass

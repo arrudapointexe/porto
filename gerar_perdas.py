@@ -12,7 +12,7 @@ from playwright.sync_api import sync_playwright
 
 print("   -> A carregar dependências do SLAimile...")
 from SLAimile import baixar_inventario
-from imile_utils import login_imile
+from imile_utils import login_imile, sessao_imile
 from config import ITR_LOC_CITIES, ITR_INT_CITIES, JML_LOC_CITIES, JML_INT_CITIES, BACKLOG_FIM_DE_SEMANA, BACKLOG_DIA_DE_SEMANA
 
 print("   -> Módulos do gerar_perdas carregados com sucesso!")
@@ -65,13 +65,12 @@ def extrair_relatorio_diario_completo(usuario_jml, senha_jml, usuario_itr, senha
     }
 
     def processar_base_completa(sigla, usuario, senha, cidades_loc, cidades_int, p):
-        browser = p.chromium.launch(headless=False, args=["--start-maximized"])
-        context = browser.new_context(accept_downloads=True, no_viewport=True)
-        page = context.new_page()
-        
+        sessao = sessao_imile(p, sigla, usuario, senha, headless_fallback=False)
+        sessao_ativa = False
         try:
             print(f"\n[{sigla}] Iniciando extração completa (Inventário + Acareações)...")
-            login_imile(page, usuario, senha)
+            page = sessao.__enter__()
+            sessao_ativa = True
             caminho_arquivo = baixar_inventario(page, sigla)
             
             df_int_counts, df_loc_counts, total_perdas = {}, {}, 0
@@ -159,7 +158,8 @@ def extrair_relatorio_diario_completo(usuario_jml, senha_jml, usuario_itr, senha
             print(f"[{sigla}] Erro no fluxo: {e}")
             return {}, {}, 0, "Erro"
         finally:
-            browser.close()
+            if sessao_ativa:
+                sessao.__exit__(None, None, None)
 
     with sync_playwright() as p:
         itr_int_counts, itr_loc_counts, itr_tot, itr_aca = processar_base_completa("ITR", usuario_itr, senha_itr, ITR_LOC_CITIES, ITR_INT_CITIES, p)
