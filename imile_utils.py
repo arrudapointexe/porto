@@ -152,10 +152,7 @@ def login_imile(page, usuario, senha, timeout_2fa=180):
     print("Login na iMile realizado com sucesso.")
 
 
-ALIASES_BASE_IMILE = {
-    "SNB": ["SNB", "SBN"],
-    "SBN": ["SBN", "SNB"],
-}
+ALIASES_BASE_IMILE = {}
 
 
 def _padrao_base_imile(sigla_alvo: str):

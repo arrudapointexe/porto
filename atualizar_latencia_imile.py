@@ -1,4 +1,4 @@
-﻿import os
+import os
 import re
 import sys
 import unicodedata
@@ -513,6 +513,19 @@ def baixar_inventario_imile(page, sigla):
     # Espera a página de inventário carregar um elemento chave
     print(f"[{sigla}] INFO: Aguardando a página de inventário carregar...")
     page.locator('.ImileActionButton-root:has-text("Export")').first.wait_for(state="visible", timeout=45000)
+    page.wait_for_timeout(3000)
+
+    # Verifica se a estação realmente possui itens antes de exportar (evita baixar arquivo antigo de outra base)
+    try:
+        paginacao_txt = page.evaluate("""() => {
+            const el = document.querySelector('[class*="pagination"]');
+            return el ? (el.innerText || '').replace(/\\s+/g, ' ').trim() : '';
+        }""")
+        if re.search(r'total\s+0\s+items|total\s+0\b', paginacao_txt, re.IGNORECASE):
+            print(f"[{sigla}] WARN: Inventory Monitor retornou 0 itens para '{sigla}' ({paginacao_txt}). Abortando export para não baixar arquivo antigo de outra base.")
+            return None
+    except Exception:
+        pass
 
     print(f"[{sigla}] INFO: Solicitando a exportação do inventário completo...")
     page.locator('.ImileActionButton-root:has-text("Export")').first.click(force=True)
