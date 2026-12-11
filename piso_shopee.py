@@ -1,10 +1,12 @@
 
 import os
 import glob
+import zipfile
 import sqlite3
 import pandas as pd
 import time
 import sys
+from datetime import datetime
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
 
 # Fix encoding para suportar emojis no Windows
@@ -58,9 +60,21 @@ def insert_data(codigo, rua, cidade, bairro, data_recebimento):
     conn.close()
 
 def ler_planilha_segura(caminho):
-    """Lê um arquivo .csv ou .xlsx de forma robusta, tentando diferentes separadores e encodings."""
+    """Lê um arquivo .csv, .xlsx ou .zip de forma robusta, tentando diferentes separadores e encodings."""
     print(f"📄 Lendo o arquivo baixado: {os.path.basename(caminho)}")
-    if caminho.endswith('.csv'):
+    if caminho.lower().endswith('.zip'):
+        try:
+            with zipfile.ZipFile(caminho, 'r') as zip_ref:
+                zip_ref.extractall(DOWNLOAD_DIR)
+            extraidos = glob.glob(os.path.join(DOWNLOAD_DIR, "*.csv")) + glob.glob(os.path.join(DOWNLOAD_DIR, "*.xlsx"))
+            if extraidos:
+                caminho = max(extraidos, key=os.path.getmtime)
+                print(f"🗜️ Arquivo extraído do ZIP: {os.path.basename(caminho)}")
+        except Exception as e:
+            print(f"❌ Erro ao extrair ZIP: {e}")
+            return pd.DataFrame()
+
+    if caminho.lower().endswith('.csv'):
         tentativas = [
             (',', 'utf-8-sig'), (',', 'utf-8'), (',', 'latin1'),
             (';', 'utf-8-sig'), (';', 'latin1')
@@ -68,16 +82,17 @@ def ler_planilha_segura(caminho):
         for sep, enc in tentativas:
             try:
                 df = pd.read_csv(caminho, sep=sep, encoding=enc, dtype=str, on_bad_lines='warn')
-                # A good CSV should have a reasonable number of columns
                 if len(df.columns) > 5:
-                    print(f"✅ Arquivo CSV lido com sucesso (sep='{sep}', encoding='{enc}').")
+                    df.columns = df.columns.astype(str).str.replace('\ufeff', '', regex=False).str.strip()
+                    print(f"✅ Arquivo CSV lido com sucesso (sep='{sep}', encoding='{enc}', {len(df.columns)} colunas).")
                     return df
             except Exception:
                 continue
-    elif caminho.endswith('.xlsx'):
+    elif caminho.lower().endswith('.xlsx'):
         try:
             df = pd.read_excel(caminho, dtype=str)
-            print("✅ Arquivo XLSX lido com sucesso.")
+            df.columns = df.columns.astype(str).str.replace('\ufeff', '', regex=False).str.strip()
+            print(f"✅ Arquivo XLSX lido com sucesso ({len(df.columns)} colunas).")
             return df
         except Exception as e:
             print(f"❌ Erro ao ler arquivo XLSX: {e}")
@@ -85,6 +100,44 @@ def ler_planilha_segura(caminho):
         
     print("❌ Não foi possível ler a planilha com as configurações testadas.")
     return pd.DataFrame()
+
+
+def encontrar_coluna(colunas, candidatos_exatos, candidatos_parciais=()):
+    """Localiza uma coluna pelo nome (inglês ou português), sem depender de índice fixo."""
+    mapa = {str(c).strip().lower(): c for c in colunas}
+    for cand in candidatos_exatos:
+        if cand.lower() in mapa:
+            return mapa[cand.lower()]
+    for cand in candidatos_parciais:
+        cand_l = cand.lower()
+        for norm, orig in mapa.items():
+            if cand_l in norm:
+                return orig
+    return None
+
+
+def parsear_datas_shopee(serie):
+    """Converte coluna de data/hora da Shopee suportando variações de formato."""
+    s = serie.astype(str).str.strip()
+    resultado = pd.Series(pd.NaT, index=s.index, dtype="datetime64[ns]")
+    formatos = [
+        '%d-%m-%Y %H:%M',
+        '%d-%m-%Y %H:%M:%S',
+        '%Y-%m-%d %H:%M:%S',
+        '%Y-%m-%d %H:%M',
+        '%d/%m/%Y %H:%M',
+        '%d/%m/%Y %H:%M:%S',
+    ]
+    for fmt in formatos:
+        mask = resultado.isna() & s.ne('') & s.str.lower().ne('nan')
+        if not mask.any():
+            break
+        convertido = pd.to_datetime(s[mask], format=fmt, errors='coerce')
+        resultado.loc[mask] = convertido
+    mask_restante = resultado.isna() & s.ne('') & s.str.lower().ne('nan')
+    if mask_restante.any():
+        resultado.loc[mask_restante] = pd.to_datetime(s[mask_restante], dayfirst=True, errors='coerce')
+    return resultado
 
 # --- Funções Principais com Playwright ---
 def download_floor_report(page):
@@ -240,21 +293,46 @@ def main():
             browser.close()
             return
 
-        col_tracking = next((c for c in df.columns if 'tracking number' in c.lower()), None)
-        col_date = df.columns[16] if len(df.columns) > 16 else None
-        col_cep = df.columns[6] if len(df.columns) > 6 else None # Coluna G
+        col_tracking = encontrar_coluna(
+            df.columns,
+            candidatos_exatos=['sls tracking number', 'tracking number', 'número de rastreamento', 'numero de rastreamento', 'order id'],
+            candidatos_parciais=['tracking number', 'rastreamento', 'order id'],
+        )
+        col_date = encontrar_coluna(
+            df.columns,
+            candidatos_exatos=[
+                'current station received time',
+                'hora de recebimento na estação atual',
+                'hora de recebimento na estacao atual',
+                'received time',
+                'hora de recebimento',
+                'data de recebimento',
+            ],
+            candidatos_parciais=['current station received', 'received time', 'recebimento'],
+        )
+        col_cep = encontrar_coluna(
+            df.columns,
+            candidatos_exatos=['zipcode name', 'postal code', 'zipcode', 'zip code', 'cep', 'código postal', 'codigo postal'],
+            candidatos_parciais=['zipcode', 'postal code', 'zip code', 'cep'],
+        )
+        col_cep_fallback = encontrar_coluna(
+            [c for c in df.columns if c != col_cep],
+            candidatos_exatos=['postal code', 'zipcode name', 'cep', 'código postal', 'codigo postal'],
+            candidatos_parciais=['postal code', 'zipcode', 'cep'],
+        )
 
         if not all([col_tracking, col_date, col_cep]):
             print(f"❌ Colunas essenciais não encontradas. Código:'{col_tracking}', Data:'{col_date}', CEP:'{col_cep}'.")
+            print(f"📋 Colunas disponíveis ({len(df.columns)}): {list(df.columns)}")
             browser.close()
             return
 
-        print(f"✅ Colunas encontradas: Código='{col_tracking}', Data='{col_date}', CEP='{col_cep}'")
+        print(f"✅ Colunas encontradas: Código='{col_tracking}', Data='{col_date}', CEP='{col_cep}'" + (f" (fallback='{col_cep_fallback}')" if col_cep_fallback else ""))
         
         # --- FILTRO DE DATA ---
         print("🔎 Filtrando pacotes recebidos no dia de hoje...")
         today = pd.Timestamp.now().normalize()
-        df[col_date] = pd.to_datetime(df[col_date], format='%d-%m-%Y %H:%M', errors='coerce')
+        df[col_date] = parsear_datas_shopee(df[col_date])
         original_count = len(df)
         df = df[df[col_date].dt.normalize() == today].copy()
         print(f"✅ Filtro de data aplicado. Pacotes de hoje: {len(df)} (de {original_count} no total).")
@@ -265,7 +343,11 @@ def main():
 
         # --- FILTRO DE CIDADE POR CEP ---
         print("🔎 Mapeando cidades pelo CEP e aplicando filtros...")
-        df['cidade_mapeada'] = df[col_cep].apply(get_city_from_cep)
+        serie_cep = df[col_cep].fillna('').astype(str).str.strip()
+        if col_cep_fallback:
+            vazio_mask = serie_cep.eq('') | serie_cep.str.lower().eq('nan')
+            serie_cep = serie_cep.where(~vazio_mask, df[col_cep_fallback].fillna('').astype(str).str.strip())
+        df['cidade_mapeada'] = serie_cep.apply(get_city_from_cep)
         
         # 1. Manter apenas as cidades que foram mapeadas com sucesso
         pre_filter_count = len(df)
@@ -287,7 +369,7 @@ def main():
         print("\n🚚 Iniciando a processamento dos detalhes de cada pedido...")
         page.goto("https://spx.shopee.com.br/#/orderDetail/search", wait_until="domcontentloaded")
 
-        for index, row in df.iterrows():
+        for pos, (_, row) in enumerate(df.iterrows(), 1):
             codigo = str(row[col_tracking]).strip()
             data_recebimento = row[col_date]
 
@@ -297,21 +379,24 @@ def main():
             data_str = pd.to_datetime(data_recebimento).strftime('%d/%m/%Y %H:%M:%S') if pd.notna(data_recebimento) else ""
             cidade_mapeada = row['cidade_mapeada']
             
-            print(f"\nProcessing {index + 1}/{len(df)}: {codigo} (Cidade Mapeada: {cidade_mapeada})")
+            print(f"\nProcessing {pos}/{len(df)}: {codigo} (Cidade Mapeada: {cidade_mapeada})")
             
-            # Pesquisa detalhada apenas para João Monlevade
-            if cidade_mapeada == 'João Monlevade':
-                rua, cidade, bairro = get_order_details(page, codigo)
-                if rua or cidade or bairro:
-                    insert_data(codigo, rua, cidade, bairro, data_str)
-                    print(f"  - ✔️ Sucesso! Rua: {rua}, Cidade: {cidade}, Bairro: {bairro}. Dados salvos.")
-                else:
-                    print(f"  - ❌ Falha ao extrair informações para o código {codigo}.")
-                    insert_data(codigo, 'N/A', cidade_mapeada, 'N/A', data_str)
+            rua, cidade, bairro = get_order_details(page, codigo)
+            if rua or cidade or bairro:
+                insert_data(codigo, rua, cidade, bairro, data_str)
+                print(f"  - ✔️ Sucesso! Rua: {rua}, Cidade: {cidade}, Bairro: {bairro}. Dados salvos.")
             else:
-                # Para outras cidades, pula a pesquisa detalhada para economizar tempo
-                print(f"  - ⏭️ Pulando pesquisa detalhada para {cidade_mapeada}.")
+                print(f"  - ❌ Falha ao extrair informações para o código {codigo}.")
                 insert_data(codigo, 'N/A', cidade_mapeada, 'N/A', data_str)
+
+        print("\n📦 Exportando dados para Excel...")
+        conn = sqlite3.connect(DB_FILE)
+        df_export = pd.read_sql_query("SELECT * FROM piso_shopee", conn)
+        conn.close()
+        
+        arquivo_saida = f"resultado_piso_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+        df_export.to_excel(arquivo_saida, index=False)
+        print(f"✅ Arquivo exportado com sucesso: {arquivo_saida}")
 
         print("\n🎉 Processo concluído com sucesso!")
         browser.close()
