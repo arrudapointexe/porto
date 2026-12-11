@@ -364,17 +364,37 @@ def buscar_arquivo_destinatario(page, awb_list, sigla):
                 confirm_button = page.locator('.export-button').first
                 if confirm_button.count() and confirm_button.is_visible():
                     confirm_button.click(force=True)
-                    page.wait_for_timeout(1000)
+                    page.wait_for_timeout(4000)
                     print(f"[{sigla}] INFO: Abrindo a central de downloads para baixar o resultado do destinatário...")
-                    page.locator('span.Imile-ButtonIcon-root svg path[d*="M8 0C3.57"]').locator('..').first.click(force=True)
-                    page.wait_for_timeout(1000)
-                    btn_baixar = page.locator('button:has-text("download")').last
-                    btn_baixar.wait_for(state="visible", timeout=30000)
+                    btn_baixar = None
+                    for tentativa_dl in range(3):
+                        try:
+                            page.locator('span.Imile-ButtonIcon-root svg path[d*="M8 0C3.57"]').locator('..').first.click(force=True)
+                            page.wait_for_timeout(1500)
+                            cand = page.locator('button:has-text("download"), button:has-text("Baixar")').last
+                            cand.wait_for(state="visible", timeout=15000)
+                            btn_baixar = cand
+                            break
+                        except Exception:
+                            try:
+                                page.keyboard.press("Escape")
+                            except Exception:
+                                pass
+                            page.wait_for_timeout(3000)
+
+                    if btn_baixar is None:
+                        raise TimeoutError('Botão "download" não apareceu na central de downloads após 3 tentativas.')
+
                     with page.expect_download(timeout=120000) as download_info:
                         btn_baixar.click(force=True)
                     download = download_info.value
                     caminho_destino = f"destinatario_{sigla}_lote_{indice_lote + 1}.xlsx"
                     download.save_as(caminho_destino)
+                    try:
+                        page.keyboard.press("Escape")
+                        page.wait_for_timeout(500)
+                    except Exception:
+                        pass
                     print(f"[{sigla}] SUCCESS: Arquivo de destinatário salvo como '{caminho_destino}'")
                     return caminho_destino
             except Exception as e:
@@ -513,19 +533,48 @@ def baixar_inventario_imile(page, sigla):
     # Espera a página de inventário carregar um elemento chave
     print(f"[{sigla}] INFO: Aguardando a página de inventário carregar...")
     page.locator('.ImileActionButton-root:has-text("Export")').first.wait_for(state="visible", timeout=45000)
-    page.wait_for_timeout(3000)
 
-    # Verifica se a estação realmente possui itens antes de exportar (evita baixar arquivo antigo de outra base)
-    try:
-        paginacao_txt = page.evaluate("""() => {
-            const el = document.querySelector('[class*="pagination"]');
-            return el ? (el.innerText || '').replace(/\\s+/g, ' ').trim() : '';
-        }""")
-        if re.search(r'total\s+0\s+items|total\s+0\b', paginacao_txt, re.IGNORECASE):
-            print(f"[{sigla}] WARN: Inventory Monitor retornou 0 itens para '{sigla}' ({paginacao_txt}). Abortando export para não baixar arquivo antigo de outra base.")
-            return None
-    except Exception:
-        pass
+    # Aguarda os dados da tabela carregarem (a paginação mostra "total 0 items" enquanto a API ainda responde)
+    paginacao_txt = ""
+    tem_itens = False
+    search_clicado = False
+    for segundo in range(25):
+        try:
+            estado_tab = page.evaluate("""() => {
+                const pag = document.querySelector('[class*="pagination"]');
+                const pagTxt = pag ? (pag.innerText || '').replace(/\\s+/g, ' ').trim() : '';
+                const linhas = Array.from(document.querySelectorAll('tbody tr')).filter(tr => {
+                    const t = (tr.innerText || '').trim();
+                    return t.length > 15;
+                }).length;
+                return { pagTxt, linhas };
+            }""")
+            paginacao_txt = estado_tab.get("pagTxt", "")
+            linhas_visiveis = estado_tab.get("linhas", 0)
+            m_tot = re.search(r'total\s+(\d+)\b', paginacao_txt, re.IGNORECASE)
+            total_num = int(m_tot.group(1)) if m_tot else -1
+
+            if total_num > 0 or linhas_visiveis > 0:
+                tem_itens = True
+                break
+
+            # Se após 8s ainda estiver zerado (comum logo após trocar de base), força um clique em Search
+            if segundo == 8 and not search_clicado:
+                search_clicado = True
+                try:
+                    btn_search = page.locator('button:has-text("Search"), button:has-text("Pesquisar"), button:has-text("Query")').first
+                    if btn_search.count() and btn_search.is_visible():
+                        print(f"[{sigla}] INFO: Tabela ainda carregando, clicando em 'Search' para atualizar...")
+                        btn_search.click(force=True)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        page.wait_for_timeout(1000)
+
+    if not tem_itens and re.search(r'total\s+0\s+items|total\s+0\b', paginacao_txt, re.IGNORECASE):
+        print(f"[{sigla}] WARN: Inventory Monitor permaneceu com 0 itens após 25s para '{sigla}' ({paginacao_txt}). Abortando export para não baixar arquivo antigo de outra base.")
+        return None
 
     print(f"[{sigla}] INFO: Solicitando a exportação do inventário completo...")
     page.locator('.ImileActionButton-root:has-text("Export")').first.click(force=True)
@@ -572,6 +621,11 @@ def baixar_inventario_imile(page, sigla):
     # Salva com um nome temporário para não confundir com arquivos finais
     caminho_temporario = f"temp_inventario_{sigla}.xlsx"
     download.save_as(caminho_temporario)
+    try:
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(500)
+    except Exception:
+        pass
 
     print(f"[{sigla}] SUCCESS: Inventário baixado e salvo como '{caminho_temporario}'")
     return caminho_temporario
