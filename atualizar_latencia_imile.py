@@ -279,6 +279,37 @@ def buscar_arquivo_destinatario(page, awb_list, sigla):
                 continue
         return None
 
+    def _validar_arquivo_lote(caminho_arquivo, awb_lote):
+        """
+        Garante que o Excel baixado da Central de Downloads realmente pertence ao lote
+        atual de destinatários (e não é um arquivo antigo de outro lote/base ou de inventário).
+        """
+        try:
+            df_check = pd.read_excel(caminho_arquivo, dtype=str)
+            if df_check is None or df_check.empty:
+                return False, 0, "arquivo vazio"
+
+            col_awb_check = buscar_coluna_por_tokens(df_check.columns, ['waybill', 'tracking', 'awb', 'bill'])
+            tem_col_dest = any(
+                any(tok in str(c).lower() for tok in ['consignee', 'address', 'receiver', 'destinat'])
+                for c in df_check.columns
+            )
+            if not col_awb_check or not tem_col_dest:
+                return False, 0, "sem colunas de destinatário (provável arquivo de inventário antigo)"
+
+            awbs_esperados = {str(a).strip() for a in awb_lote if str(a).strip()}
+            awbs_arquivo = {str(a).strip() for a in df_check[col_awb_check].dropna().tolist() if str(a).strip()}
+            overlap = len(awbs_esperados & awbs_arquivo)
+            minimo_esperado = 1 if len(awbs_esperados) < 10 else max(3, int(len(awbs_esperados) * 0.25))
+            if overlap < minimo_esperado:
+                return False, overlap, f"apenas {overlap}/{len(awbs_esperados)} AWBs do lote atual (arquivo antigo)"
+
+            return True, overlap, "OK"
+        except Exception as e_val:
+            return False, 0, f"erro ao validar Excel: {e_val}"
+
+    arquivos_baixados_dest = set()
+
     def consultar_lote(awb_lote, indice_lote):
         input_locator = encontrar_input(page)
         if input_locator is None:
@@ -364,39 +395,64 @@ def buscar_arquivo_destinatario(page, awb_list, sigla):
                 confirm_button = page.locator('.export-button').first
                 if confirm_button.count() and confirm_button.is_visible():
                     confirm_button.click(force=True)
-                    page.wait_for_timeout(4000)
-                    print(f"[{sigla}] INFO: Abrindo a central de downloads para baixar o resultado do destinatário...")
-                    btn_baixar = None
-                    for tentativa_dl in range(3):
+                    print(f"[{sigla}] INFO: Aguardando a iMile gerar o arquivo de destinatário do lote {indice_lote + 1}...")
+                    page.wait_for_timeout(12000)
+
+                    caminho_destino = f"destinatario_{sigla}_lote_{indice_lote + 1}.xlsx"
+                    for tentativa_dl in range(6):
                         try:
+                            print(f"[{sigla}] INFO: Abrindo a central de downloads (tentativa {tentativa_dl + 1}/6)...")
                             page.locator('span.Imile-ButtonIcon-root svg path[d*="M8 0C3.57"]').locator('..').first.click(force=True)
-                            page.wait_for_timeout(1500)
-                            cand = page.locator('button:has-text("download"), button:has-text("Baixar")').last
-                            cand.wait_for(state="visible", timeout=15000)
-                            btn_baixar = cand
-                            break
-                        except Exception:
+                            page.wait_for_timeout(1800)
+
+                            botoes_dl = page.locator('button:has-text("download"), button:has-text("Baixar")')
+                            botoes_dl.first.wait_for(state="visible", timeout=15000)
+                            qtd_botoes = botoes_dl.count()
+
+                            # Prioriza .last (padrão do modal de exportação), mas alterna com .first se houver vários e o anterior era antigo
+                            if tentativa_dl % 2 == 1 and qtd_botoes >= 2:
+                                cand = botoes_dl.first
+                            else:
+                                cand = botoes_dl.last
+
+                            with page.expect_download(timeout=120000) as download_info:
+                                cand.click(force=True)
+                            download = download_info.value
+                            nome_sugerido = getattr(download, "suggested_filename", "") or ""
+                            download.save_as(caminho_destino)
+
+                            try:
+                                page.keyboard.press("Escape")
+                                page.wait_for_timeout(500)
+                            except Exception:
+                                pass
+
+                            valido, overlap, motivo = _validar_arquivo_lote(caminho_destino, awb_lote)
+                            if valido and (not nome_sugerido or nome_sugerido not in arquivos_baixados_dest):
+                                if nome_sugerido:
+                                    arquivos_baixados_dest.add(nome_sugerido)
+                                print(f"[{sigla}] SUCCESS: Arquivo de destinatário validado ({overlap}/{len(awb_lote)} AWBs) salvo como '{caminho_destino}'")
+                                return caminho_destino
+
+                            # Arquivo antigo/repetido: descarta e espera o novo terminar de gerar
+                            motivo_final = "arquivo já baixado em lote anterior" if (valido and nome_sugerido in arquivos_baixados_dest) else motivo
+                            print(f"[{sigla}] WARN: Download descartado ({motivo_final}). Aguardando 8s para a nova exportação concluir...")
+                            try:
+                                if os.path.exists(caminho_destino):
+                                    os.remove(caminho_destino)
+                            except Exception:
+                                pass
+                            page.wait_for_timeout(8000)
+
+                        except Exception as e_dl:
                             try:
                                 page.keyboard.press("Escape")
                             except Exception:
                                 pass
-                            page.wait_for_timeout(3000)
+                            print(f"[{sigla}] WARN: Tentativa {tentativa_dl + 1}/6 na central de downloads falhou: {e_dl}. Aguardando 6s...")
+                            page.wait_for_timeout(6000)
 
-                    if btn_baixar is None:
-                        raise TimeoutError('Botão "download" não apareceu na central de downloads após 3 tentativas.')
-
-                    with page.expect_download(timeout=120000) as download_info:
-                        btn_baixar.click(force=True)
-                    download = download_info.value
-                    caminho_destino = f"destinatario_{sigla}_lote_{indice_lote + 1}.xlsx"
-                    download.save_as(caminho_destino)
-                    try:
-                        page.keyboard.press("Escape")
-                        page.wait_for_timeout(500)
-                    except Exception:
-                        pass
-                    print(f"[{sigla}] SUCCESS: Arquivo de destinatário salvo como '{caminho_destino}'")
-                    return caminho_destino
+                    raise TimeoutError(f"Não foi possível baixar o arquivo novo de destinatário do lote {indice_lote + 1} após 6 tentativas.")
             except Exception as e:
                 print(f"[{sigla}] WARN: Falha ao exportar arquivo de destinatário no lote {indice_lote + 1}: {e}")
 
