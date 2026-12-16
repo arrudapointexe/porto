@@ -654,7 +654,7 @@ def processar_lote_shopee(entradas):
                     info = _extrair_info_pedido_spx(page, codigo)
 
                     if not info.get("logado", True):
-                        return False, "🔒 *Sessão da Shopee SPX expirada!* Faça login na guia da Shopee aberta no Chrome dos bots (porta 9222) e tente novamente."
+                        return False, "🔒 *Sessão da Shopee SPX expirada!* Faça login novamente no perfil do bot (`C:\\PerfilBotShopee`) e tente novamente."
 
                     cat = info["categoria"]
                     status_bruto = info["status_bruto"]

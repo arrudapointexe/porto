@@ -442,25 +442,24 @@ def _lock_sessao_arquivo(caminho_lock, nome_robo="Shopee", timeout=600):
 @contextmanager
 def sessao_shopee(p, user_data_dir=r"C:\PerfilBotShopee", headless_fallback=True):
     """
-    Reutiliza a MESMA instância do Chrome permanente da iMile (porta 9222) em uma
-    2ª guia dedicada para a Shopee SPX — economiza RAM/CPU e evita abrir outro Chrome.
-    Se a porta 9222 não estiver aberta, usa o perfil local como fallback.
+    Abre uma sessão isolada e super leve (headless, 1 processo renderer, 0 MB em repouso)
+    exclusiva da Shopee SPX usando C:\\PerfilBotShopee.
+    Não compartilha a porta CDP 9222 da iMile, pois a aba da Shopee SPX trava o
+    handshake connect_over_cdp quando fica em segundo plano junto com a iMile.
     """
-    if cdp_disponivel():
-        with _lock_sessao_arquivo(SHOPEE_LOCK_FILE, nome_robo="Shopee SPX"):
-            browser = p.chromium.connect_over_cdp(IMILE_CDP_URL)
-            page = _obter_pagina_shopee_cdp(browser)
-            try:
-                yield page
-            finally:
-                # Nunca fecha a guia nem o Chrome permanente!
-                pass
-    else:
+    with _lock_sessao_arquivo(SHOPEE_LOCK_FILE, nome_robo="Shopee SPX"):
         browser = p.chromium.launch_persistent_context(
             user_data_dir=user_data_dir,
             headless=headless_fallback,
             accept_downloads=True,
-            args=["--disable-gpu", "--disable-dev-shm-usage"],
+            args=[
+                "--disable-gpu",
+                "--disable-dev-shm-usage",
+                "--disable-extensions",
+                "--disable-background-networking",
+                "--renderer-process-limit=1",
+                "--no-sandbox",
+            ],
         )
         page = browser.pages[0] if browser.pages else browser.new_page()
         try:
