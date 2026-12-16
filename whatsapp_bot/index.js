@@ -31,7 +31,7 @@ const JANELA_FOTOS_RECENTES_MS = 120000;
 const REGEX_GATILHO_AT = /(?:^|[\s\n])(#?at|teste_at)(?:$|[\s\n.,!?:;-])/i;
 
 // Prefixo das próprias respostas do bot (evita loop infinito ao testar no próprio privado)
-const REGEX_RESPOSTA_BOT = /^(📦 \*Verificação Shopee|✅ `BR|🚚 `BR|↩️ `BR|⚠️ `BR|⛔ `BR|❌ \*Foto|❌ Erro no robô|🔒 \*Sessão da Shopee)/;
+const REGEX_RESPOSTA_BOT = /^(AT20\d{6}[A-Z0-9]{2,16}$|📦 \*Verificação Shopee|✅ `BR|🚚 `BR|↩️ `BR|⚠️ `BR|⛔ `BR|❌ \*Foto|❌ Erro no robô|🔒 \*Sessão da Shopee)/;
 
 const PYTHON_PATH = 'C:\\bots\\venv\\Scripts\\python.exe';
 const SCRIPT_PATH = 'C:\\bots\\shopee_at_automator.py';
@@ -236,7 +236,10 @@ async function executarLotePython({ client, chatId, replyToMsgId, mediaMsgs, ext
                         output = '⚠️ O robô não retornou resultado. Tente novamente.';
                     }
 
-                    await responderSegura(client, chatId, output, replyToMsgId);
+                    const partes = output.split(/\r?\n---SEPARAR_MSG---\r?\n/).map((p) => p.trim()).filter(Boolean);
+                    for (const parte of partes) {
+                        await responderSegura(client, chatId, parte, replyToMsgId);
+                    }
                     resolve();
                 }
             );

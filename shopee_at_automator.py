@@ -716,14 +716,20 @@ def processar_lote_shopee(entradas):
                         }
 
             # 2. Cria UMA única AT agrupando todos os pacotes elegíveis deste envio
+            at_criada = None
+            aceitos_na_at = set()
             if elegiveis_at:
                 at_code, aceitos, erros_at = _criar_at_para_codigos(page, elegiveis_at)
+                if at_code and aceitos:
+                    at_criada = at_code
+                    aceitos_na_at = set(aceitos)
                 for codigo in elegiveis_at:
                     if codigo in aceitos:
                         if at_code:
                             resultados[codigo] = {
                                 "ok": True,
-                                "linha": f"✅ `{codigo}`\n*AT Criada:* `{at_code}` _({origem_elegivel[codigo]})_",
+                                "na_at": True,
+                                "linha": at_code,
                             }
                         else:
                             resultados[codigo] = {
@@ -745,24 +751,40 @@ def processar_lote_shopee(entradas):
             except Exception:
                 pass
 
-    # 3. Monta a resposta final limpa para o WhatsApp
-    blocos = []
-    algum_sucesso = False
+    # 3. Monta a resposta final:
+    # - Se gerou AT, envia SOMENTE o código da AT sozinho (limpo para copiar em 1 toque).
+    # - Se no mesmo álbum houve outros itens (em rota, entregue, devolução, erro), manda os avisos numa 2ª mensagem separada.
+    avisos_extras = []
+    algum_sucesso = bool(at_criada)
     for it in itens_entrada:
         if it["erro_leitura"]:
-            blocos.append(it["erro_leitura"])
+            avisos_extras.append(it["erro_leitura"])
         else:
             res = resultados.get(it["codigo"])
-            if res:
-                if res.get("ok"):
-                    algum_sucesso = True
-                blocos.append(res["linha"])
+            if not res:
+                continue
+            if res.get("na_at"):
+                continue
+            if res.get("ok"):
+                algum_sucesso = True
+            avisos_extras.append(res["linha"])
 
-    if len(blocos) == 1:
-        return algum_sucesso, blocos[0]
+    if at_criada and not avisos_extras:
+        return True, at_criada
+
+    if at_criada and avisos_extras:
+        bloco_avisos = (
+            avisos_extras[0]
+            if len(avisos_extras) == 1
+            else "\n\n".join(f"*{i}.* {b}" for i, b in enumerate(avisos_extras, 1))
+        )
+        return True, f"{at_criada}\n---SEPARAR_MSG---\n{bloco_avisos}"
+
+    if len(avisos_extras) == 1:
+        return algum_sucesso, avisos_extras[0]
 
     cabecalho = f"📦 *Verificação Shopee ({len(itens_entrada)} item(ns)):*\n"
-    corpo = "\n\n".join(f"*{i}.* {b}" for i, b in enumerate(blocos, 1))
+    corpo = "\n\n".join(f"*{i}.* {b}" for i, b in enumerate(avisos_extras, 1))
     return algum_sucesso, f"{cabecalho}\n{corpo}"
 
 
