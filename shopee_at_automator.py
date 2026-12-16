@@ -14,6 +14,7 @@ if sys.stdout and getattr(sys.stdout, "encoding", "").lower() != "utf-8":
 import cv2
 import zxingcpp
 from playwright.sync_api import sync_playwright
+from imile_utils import sessao_shopee
 
 USER_DATA_DIR = r"C:\PerfilBotShopee"
 
@@ -646,110 +647,99 @@ def processar_lote_shopee(entradas):
     origem_elegivel = {}  # codigo -> "Hub_Received" | "Recebido na base"
 
     with sync_playwright() as p:
-        browser = p.chromium.launch_persistent_context(
-            user_data_dir=USER_DATA_DIR,
-            headless=False,
-            accept_downloads=True,
-        )
-        page = browser.pages[0] if browser.pages else browser.new_page()
-
         try:
-            # 1. Consulta o status de cada pacote do lote
-            for codigo in codigos_validos:
-                info = _extrair_info_pedido_spx(page, codigo)
+            with sessao_shopee(p, user_data_dir=USER_DATA_DIR, headless_fallback=True) as page:
+                # 1. Consulta o status de cada pacote do lote
+                for codigo in codigos_validos:
+                    info = _extrair_info_pedido_spx(page, codigo)
 
-                if not info.get("logado", True):
-                    return False, "🔒 *Sessão da Shopee SPX expirada!* Faça login novamente no perfil do bot (`C:\\PerfilBotShopee`) e tente de novo."
+                    if not info.get("logado", True):
+                        return False, "🔒 *Sessão da Shopee SPX expirada!* Faça login na guia da Shopee aberta no Chrome dos bots (porta 9222) e tente novamente."
 
-                cat = info["categoria"]
-                status_bruto = info["status_bruto"]
-                responsavel = info["responsavel"]
-                at_atual = info["at_atual"]
+                    cat = info["categoria"]
+                    status_bruto = info["status_bruto"]
+                    responsavel = info["responsavel"]
+                    at_atual = info["at_atual"]
 
-                if cat == "nao_encontrado":
-                    resultados[codigo] = {
-                        "ok": False,
-                        "linha": f"⚠️ `{codigo}`\nNão encontrado no SPX. Confira o código.",
-                    }
-
-                elif cat == "delivering":
-                    quem = f"*{responsavel}*" if responsavel else "*(motorista/app não identificado na tela — conferir no SPX)*"
-                    extra_at = f" | Tarefa: `{at_atual}`" if at_atual else ""
-                    resultados[codigo] = {
-                        "ok": True,
-                        "linha": f"🚚 `{codigo}`\n*Em Rota (Delivering):* está no app de {quem}{extra_at}.",
-                    }
-
-                elif cat == "delivered":
-                    quem = f"*{responsavel}*" if responsavel else "*(responsável não visível na tela — conferir no SPX)*"
-                    resultados[codigo] = {
-                        "ok": True,
-                        "linha": f"✅ `{codigo}`\n*Já Entregue (Delivered):* baixado por {quem}.",
-                    }
-
-                elif cat == "intercept_return":
-                    resultados[codigo] = {
-                        "ok": True,
-                        "linha": f"↩️ `{codigo}`\n*Intercept / Return ({status_bruto}):* *DEVOLVER NA BASE!* Não entregar.",
-                    }
-
-                elif cat == "excecao":
-                    resultados[codigo] = {
-                        "ok": False,
-                        "linha": f"⛔ `{codigo}`\n*Status em exceção ({status_bruto}):* encaminhar para tratamento manual da base.",
-                    }
-
-                elif cat == "hub_received":
-                    elegiveis_at.append(codigo)
-                    origem_elegivel[codigo] = "Hub_Received"
-
-                else:
-                    # Qualquer outro status -> Receber na base e depois criar AT
-                    ok_rec, msg_rec = _receber_pacote_na_base(page, codigo)
-                    if ok_rec:
-                        elegiveis_at.append(codigo)
-                        origem_elegivel[codigo] = f"Recebido na base (era: {status_bruto})"
-                    else:
+                    if cat == "nao_encontrado":
                         resultados[codigo] = {
                             "ok": False,
-                            "linha": f"⚠️ `{codigo}`\nStatus *{status_bruto}* — falha ao receber na base: {msg_rec}",
+                            "linha": f"⚠️ `{codigo}`\nNão encontrado no SPX. Confira o código.",
                         }
 
-            # 2. Cria UMA única AT agrupando todos os pacotes elegíveis deste envio
-            at_criada = None
-            aceitos_na_at = set()
-            if elegiveis_at:
-                at_code, aceitos, erros_at = _criar_at_para_codigos(page, elegiveis_at)
-                if at_code and aceitos:
-                    at_criada = at_code
-                    aceitos_na_at = set(aceitos)
-                for codigo in elegiveis_at:
-                    if codigo in aceitos:
-                        if at_code:
-                            resultados[codigo] = {
-                                "ok": True,
-                                "na_at": True,
-                                "linha": at_code,
-                            }
+                    elif cat == "delivering":
+                        quem = f"*{responsavel}*" if responsavel else "*(motorista/app não identificado na tela — conferir no SPX)*"
+                        extra_at = f" | Tarefa: `{at_atual}`" if at_atual else ""
+                        resultados[codigo] = {
+                            "ok": True,
+                            "linha": f"🚚 `{codigo}`\n*Em Rota (Delivering):* está no app de {quem}{extra_at}.",
+                        }
+
+                    elif cat == "delivered":
+                        quem = f"*{responsavel}*" if responsavel else "*(responsável não visível na tela — conferir no SPX)*"
+                        resultados[codigo] = {
+                            "ok": True,
+                            "linha": f"✅ `{codigo}`\n*Já Entregue (Delivered):* baixado por {quem}.",
+                        }
+
+                    elif cat == "intercept_return":
+                        resultados[codigo] = {
+                            "ok": True,
+                            "linha": f"↩️ `{codigo}`\n*Intercept / Return ({status_bruto}):* *DEVOLVER NA BASE!* Não entregar.",
+                        }
+
+                    elif cat == "excecao":
+                        resultados[codigo] = {
+                            "ok": False,
+                            "linha": f"⛔ `{codigo}`\n*Status em exceção ({status_bruto}):* encaminhar para tratamento manual da base.",
+                        }
+
+                    elif cat == "hub_received":
+                        elegiveis_at.append(codigo)
+                        origem_elegivel[codigo] = "Hub_Received"
+
+                    else:
+                        # Qualquer outro status -> Receber na base e depois criar AT
+                        ok_rec, msg_rec = _receber_pacote_na_base(page, codigo)
+                        if ok_rec:
+                            elegiveis_at.append(codigo)
+                            origem_elegivel[codigo] = f"Recebido na base (era: {status_bruto})"
                         else:
                             resultados[codigo] = {
                                 "ok": False,
-                                "linha": f"⚠️ `{codigo}`\nAdicionado à AT, mas não consegui ler o código da AT na tela. Verifique no SPX.",
+                                "linha": f"⚠️ `{codigo}`\nStatus *{status_bruto}* — falha ao receber na base: {msg_rec}",
                             }
-                    else:
-                        motivo_err = erros_at.get(codigo, "Recusado pelo SPX.")
-                        resultados[codigo] = {
-                            "ok": False,
-                            "linha": f"⚠️ `{codigo}`\nNão foi possível incluir na AT: {motivo_err}",
-                        }
+
+                # 2. Cria UMA única AT agrupando todos os pacotes elegíveis deste envio
+                at_criada = None
+                aceitos_na_at = set()
+                if elegiveis_at:
+                    at_code, aceitos, erros_at = _criar_at_para_codigos(page, elegiveis_at)
+                    if at_code and aceitos:
+                        at_criada = at_code
+                        aceitos_na_at = set(aceitos)
+                    for codigo in elegiveis_at:
+                        if codigo in aceitos:
+                            if at_code:
+                                resultados[codigo] = {
+                                    "ok": True,
+                                    "na_at": True,
+                                    "linha": at_code,
+                                }
+                            else:
+                                resultados[codigo] = {
+                                    "ok": False,
+                                    "linha": f"⚠️ `{codigo}`\nAdicionado à AT, mas não consegui ler o código da AT na tela. Verifique no SPX.",
+                                }
+                        else:
+                            motivo_err = erros_at.get(codigo, "Recusado pelo SPX.")
+                            resultados[codigo] = {
+                                "ok": False,
+                                "linha": f"⚠️ `{codigo}`\nNão foi possível incluir na AT: {motivo_err}",
+                            }
 
         except Exception as e:
             return False, f"❌ Erro no robô Shopee AT: {e}"
-        finally:
-            try:
-                browser.close()
-            except Exception:
-                pass
 
     # 3. Monta a resposta final:
     # - Se gerou AT, envia SOMENTE o código da AT sozinho (limpo para copiar em 1 toque).

@@ -21,6 +21,7 @@ IMILE_MASTER_BASES = {
     if b.strip()
 }
 IMILE_LOCK_FILE = os.path.join(DIRETORIO_UTILS, ".imile_sessao.lock")
+SHOPEE_LOCK_FILE = os.path.join(DIRETORIO_UTILS, ".shopee_sessao.lock")
 
 
 def cdp_disponivel(cdp_url=None, timeout=1.5) -> bool:
@@ -365,10 +366,110 @@ def _obter_pagina_cdp(browser):
         if "imile.com" in (pg.url or "").lower():
             return pg
 
-    # 3. Usa a primeira guia disponível ou abre uma nova
-    if paginas:
-        return paginas[0]
+    # 3. Usa a primeira guia que não seja da Shopee ou abre uma nova
+    for pg in paginas:
+        if "shopee" not in (pg.url or "").lower():
+            return pg
     return context.new_page()
+
+
+def _obter_pagina_shopee_cdp(browser):
+    """Seleciona a guia da Shopee SPX já aberta no Chrome permanente (ou abre uma 2ª guia sem tocar na iMile)."""
+    context = browser.contexts[0] if browser.contexts else browser.new_context(accept_downloads=True)
+    paginas = context.pages
+
+    for pg in paginas:
+        if "spx.shopee.com.br" in (pg.url or "").lower():
+            return pg
+
+    for pg in paginas:
+        if "shopee.com.br" in (pg.url or "").lower():
+            return pg
+
+    # Abre uma 2ª guia dedicada para a Shopee SPX sem mexer na guia da iMile
+    pg_nova = context.new_page()
+    try:
+        pg_nova.goto("https://spx.shopee.com.br/#/index", wait_until="domcontentloaded")
+    except Exception:
+        pass
+    return pg_nova
+
+
+@contextmanager
+def _lock_sessao_arquivo(caminho_lock, nome_robo="Shopee", timeout=600):
+    if msvcrt is None:
+        yield
+        return
+
+    os.makedirs(DIRETORIO_UTILS, exist_ok=True)
+    f = open(caminho_lock, "a+b")
+    f.seek(0)
+    if os.path.getsize(caminho_lock) == 0:
+        f.write(b"0")
+        f.flush()
+
+    inicio = time.time()
+    travado = False
+    aviso_mostrado = False
+    try:
+        while True:
+            try:
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                travado = True
+                break
+            except OSError:
+                if not aviso_mostrado:
+                    print(f"⏳ Outro robô está usando a guia permanente da {nome_robo}. Aguardando a vez...")
+                    aviso_mostrado = True
+                if time.time() - inicio > timeout:
+                    raise TimeoutError(f"Tempo esgotado aguardando liberação da guia permanente da {nome_robo}.")
+                time.sleep(1.0)
+        yield
+    finally:
+        if travado:
+            try:
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+            except Exception:
+                pass
+        try:
+            f.close()
+        except Exception:
+            pass
+
+
+@contextmanager
+def sessao_shopee(p, user_data_dir=r"C:\PerfilBotShopee", headless_fallback=True):
+    """
+    Reutiliza a MESMA instância do Chrome permanente da iMile (porta 9222) em uma
+    2ª guia dedicada para a Shopee SPX — economiza RAM/CPU e evita abrir outro Chrome.
+    Se a porta 9222 não estiver aberta, usa o perfil local como fallback.
+    """
+    if cdp_disponivel():
+        with _lock_sessao_arquivo(SHOPEE_LOCK_FILE, nome_robo="Shopee SPX"):
+            browser = p.chromium.connect_over_cdp(IMILE_CDP_URL)
+            page = _obter_pagina_shopee_cdp(browser)
+            try:
+                yield page
+            finally:
+                # Nunca fecha a guia nem o Chrome permanente!
+                pass
+    else:
+        browser = p.chromium.launch_persistent_context(
+            user_data_dir=user_data_dir,
+            headless=headless_fallback,
+            accept_downloads=True,
+            args=["--disable-gpu", "--disable-dev-shm-usage"],
+        )
+        page = browser.pages[0] if browser.pages else browser.new_page()
+        try:
+            yield page
+        finally:
+            try:
+                browser.close()
+            except Exception:
+                pass
 
 
 @contextmanager

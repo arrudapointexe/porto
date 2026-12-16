@@ -15,6 +15,7 @@ from imile_utils import (
     cdp_disponivel,
     _esta_na_tela_login,
     _obter_pagina_cdp,
+    _obter_pagina_shopee_cdp,
 )
 
 PERFIL_CHROME = os.path.join(DIRETORIO_BASE, "chrome_imile_profile")
@@ -59,6 +60,7 @@ def abrir_chrome_permanente():
         "--no-default-browser-check",
         "--start-maximized",
         "https://ds.imile.com/",
+        "https://spx.shopee.com.br/#/index",
     ]
 
     creationflags = 0
@@ -100,6 +102,15 @@ def preparar_login_master():
                 print(f"⚠️ Faça o login manualmente com {IMILE_MASTER_USER} na janela aberta ({e}).")
         else:
             print("✅ Sessão iMile já está logada e pronta para todos os robôs (JML, ITR e SNB)!")
+
+        # Garante a 2ª guia da Shopee SPX aberta na MESMA instância do Chrome (economiza RAM)
+        page_spx = _obter_pagina_shopee_cdp(browser)
+        page_spx.wait_for_timeout(2000)
+        url_spx = (page_spx.url or "").lower()
+        if "login" in url_spx or "signin" in url_spx:
+            print("👉 Na 2ª guia (Shopee SPX), faça login 1 única vez para o robô de AT trabalhar nela sem abrir outro Chrome!")
+        else:
+            print("✅ 2ª guia da Shopee SPX já está aberta e pronta na mesma janela do Chrome!")
 
 
 if __name__ == "__main__":
