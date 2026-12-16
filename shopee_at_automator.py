@@ -350,9 +350,9 @@ def _extrair_info_pedido_spx(page, codigo_rastreio):
             }
         }
 
-        // 4. Procura código AT atual na página
+        // 4. Procura código AT atual na página (ex: AT20261216XXXXX ou AT2026121600123)
         const bodyText = document.body ? (document.body.innerText || '') : '';
-        const atMatches = bodyText.match(/AT202\d{8,16}[A-Z0-9]*/g) || [];
+        const atMatches = bodyText.match(/\bAT20\d{6}[A-Z0-9]{2,16}\b/g) || [];
 
         return {
             headerStatuses,
@@ -563,23 +563,42 @@ def _criar_at_para_codigos(page, codigos_elegiveis):
     if not aceitos:
         return None, aceitos, erros
 
+    def _capturar_codigo_at():
+        padrao_at = r"\bAT20\d{6}[A-Z0-9]{2,16}\b"
+        # 1. Tenta na URL atual (ex: .../delivery-assignment/detail/AT20261216...)
+        m_url = re.search(padrao_at, page.url or "")
+        if m_url:
+            return m_url.group(0)
+        # 2. Tenta no rótulo "ID de tarefa atribuída:"
+        try:
+            txt_tarefa = page.locator("span", has_text=re.compile(r"ID de tarefa atribuída|Assignment Task ID", re.IGNORECASE)).locator("..").first.inner_text()
+            m_at = re.search(padrao_at, txt_tarefa)
+            if m_at:
+                return m_at.group(0)
+        except Exception:
+            pass
+        # 3. Tenta no texto visível da página
+        try:
+            body_txt = page.locator("body").inner_text()
+            m_body = re.search(padrao_at, body_txt)
+            if m_body:
+                return m_body.group(0)
+        except Exception:
+            pass
+        # 4. Fallback no HTML completo
+        ats = re.findall(padrao_at, page.content())
+        return ats[0] if ats else None
+
+    # Captura ANTES de clicar em Concluído (enquanto ainda está dentro da tela da AT)
+    at_code = _capturar_codigo_at()
+
     btn_concluido = page.locator("button", has_text=re.compile(r"Concluído|Complete|Finish", re.IGNORECASE)).first
     btn_concluido.click()
     page.wait_for_timeout(2500)
 
-    at_code = None
-    try:
-        txt_tarefa = page.locator("span", has_text=re.compile(r"ID de tarefa atribuída|Assignment Task ID", re.IGNORECASE)).locator("..").first.inner_text()
-        m_at = re.search(r"AT202\d{8,16}[A-Z0-9]*", txt_tarefa)
-        if m_at:
-            at_code = m_at.group(0)
-    except Exception:
-        pass
-
+    # Caso só apareça depois de concluir, captura também após o clique
     if not at_code:
-        ats = re.findall(r"AT202\d{8,16}[A-Z0-9]*", page.content())
-        if ats:
-            at_code = ats[0]
+        at_code = _capturar_codigo_at()
 
     return at_code, aceitos, erros
 
