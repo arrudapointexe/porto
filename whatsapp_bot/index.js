@@ -1,116 +1,378 @@
 const wppconnect = require('@wppconnect-team/wppconnect');
-const { exec } = require('child_process');
+const { execFile } = require('child_process');
 const fs = require('fs');
 const path = require('path');
+const express = require('express');
+const app = express();
+app.use(express.json());
 
+// ==============================================================
+// CONFIGURAÇÕES DO ROBÔ DE AT NO WHATSAPP
+// ==============================================================
+// true  = MODO TESTE: responde APENAS no seu privado (ignora todos os grupos!)
+// false = MODO PRODUÇÃO: responde nos GRUPOS_PERMITIDOS (e nos números de teste)
+const MODO_TESTE_PVD = true;
+
+// Seu número no formato 55+DDD+Número (com e sem o 9º dígito para garantir compatibilidade)
+const NUMEROS_TESTE_PVD = ['5531971463005', '553171463005'];
+
+// Quando liberar para os grupos, adicione os IDs '@g.us' aqui e mude MODO_TESTE_PVD para false
+const GRUPOS_PERMITIDOS = [
+    // '120363142128658382@g.us',
+];
+
+// Tempo que o bot aguarda para juntar todas as fotos de um mesmo álbum (enviadas em conjunto)
+const TEMPO_ESPERA_ALBUM_MS = 4500;
+
+// Janela (em ms) para fotos enviadas sem legenda antes do motorista digitar "AT"
+const JANELA_FOTOS_RECENTES_MS = 120000;
+
+// Palavra-gatilho padronizada: aceita "AT", "#AT", "Pedir AT", "teste_at"
+const REGEX_GATILHO_AT = /(?:^|[\s\n])(#?at|teste_at)(?:$|[\s\n.,!?:;-])/i;
+
+// Prefixo das próprias respostas do bot (evita loop infinito ao testar no próprio privado)
+const REGEX_RESPOSTA_BOT = /^(📦 \*Verificação Shopee|✅ `BR|🚚 `BR|↩️ `BR|⚠️ `BR|⛔ `BR|❌ \*Foto|❌ Erro no robô|🔒 \*Sessão da Shopee)/;
+
+const PYTHON_PATH = 'C:\\bots\\venv\\Scripts\\python.exe';
+const SCRIPT_PATH = 'C:\\bots\\shopee_at_automator.py';
+
+// ==============================================================
+// ESTADO EM MEMÓRIA (ÁLBUNS + FILA SEQUENCIAL)
+// ==============================================================
+const recentMediaByKey = {};    // key -> [{ msgObj, time }]
+const pendingAlbumsByKey = {};  // key -> { chatId, replyToMsgId, mediaMsgs: [], extraCodes: Set, timer }
+const sentByBotIds = new Set(); // evita loop em mensagens enviadas pelo próprio bot
+const processingQueue = [];
+let isProcessingQueue = false;
+
+function extrairDigitos(valor) {
+    return String(valor || '').replace(/\D/g, '');
+}
+
+function ehNumeroTeste(idOuNumero) {
+    const digitos = extrairDigitos(idOuNumero);
+    if (!digitos) return false;
+    return NUMEROS_TESTE_PVD.some((num) => {
+        const n = extrairDigitos(num);
+        return digitos === n || digitos.endsWith(n.slice(-8));
+    });
+}
+
+function obterChatDestino(msg) {
+    // Se você enviar uma mensagem para si mesmo no privado, msg.fromMe === true e o chat é msg.to (ou msg.chatId)
+    return msg.fromMe ? (msg.to || msg.chatId || msg.from) : (msg.from || msg.chatId);
+}
+
+function chatAutorizado(msg, chatId) {
+    const isGroup = Boolean(msg.isGroupMsg) || String(chatId || '').endsWith('@g.us');
+
+    if (MODO_TESTE_PVD) {
+        if (isGroup) return false;
+        // Aceita seu número (recebido ou enviado para si mesmo no privado)
+        return ehNumeroTeste(chatId) || ehNumeroTeste(msg.from) || ehNumeroTeste(msg.to) || ehNumeroTeste(msg.author);
+    }
+
+    if (isGroup) {
+        if (GRUPOS_PERMITIDOS.length === 0) return true;
+        return GRUPOS_PERMITIDOS.includes(chatId);
+    }
+    return ehNumeroTeste(chatId) || ehNumeroTeste(msg.from) || ehNumeroTeste(msg.to);
+}
+
+function ehMidiaImagem(msg) {
+    if (!msg) return false;
+    if (msg.type === 'image') return true;
+    if (msg.isMedia && String(msg.mimetype || '').startsWith('image/')) return true;
+    return false;
+}
+
+function extrairCodigosBR(texto) {
+    const matches = String(texto || '').toUpperCase().match(/\bBR[A-Z0-9]{10,20}\b/g);
+    return matches ? [...new Set(matches)] : [];
+}
+
+function limparFotosAntigas(key) {
+    const agora = Date.now();
+    if (!recentMediaByKey[key]) return;
+    recentMediaByKey[key] = recentMediaByKey[key].filter((item) => (agora - item.time) < JANELA_FOTOS_RECENTES_MS);
+    if (recentMediaByKey[key].length === 0) {
+        delete recentMediaByKey[key];
+    }
+}
+
+function enfileirarLote(client, chatId, replyToMsgId, mediaMsgs, extraCodes = []) {
+    processingQueue.push({ client, chatId, replyToMsgId, mediaMsgs, extraCodes });
+    processarFila();
+}
+
+async function processarFila() {
+    if (isProcessingQueue) return;
+    isProcessingQueue = true;
+
+    while (processingQueue.length > 0) {
+        const job = processingQueue.shift();
+        await executarLotePython(job);
+    }
+
+    isProcessingQueue = false;
+}
+
+async function responderSegura(client, chatId, texto, replyToMsgId) {
+    try {
+        const sent = await client.reply(chatId, texto, replyToMsgId);
+        if (sent && sent.id) {
+            const idStr = typeof sent.id === 'string' ? sent.id : (sent.id._serialized || '');
+            if (idStr) sentByBotIds.add(idStr);
+        }
+    } catch (e) {
+        try {
+            const sent = await client.sendText(chatId, texto);
+            if (sent && sent.id) {
+                const idStr = typeof sent.id === 'string' ? sent.id : (sent.id._serialized || '');
+                if (idStr) sentByBotIds.add(idStr);
+            }
+        } catch (e2) {
+            console.error('❌ Falha ao enviar resposta no WhatsApp:', e2);
+        }
+    }
+}
+
+async function executarLotePython({ client, chatId, replyToMsgId, mediaMsgs, extraCodes }) {
+    const arquivosTemp = [];
+    const argumentos = [];
+
+    try {
+        // 1. Baixa todas as imagens do álbum/lote
+        for (let i = 0; i < mediaMsgs.length; i++) {
+            const mediaMsg = mediaMsgs[i];
+            try {
+                const messageId = mediaMsg.id || mediaMsg;
+                const b64 = await client.downloadMedia(messageId);
+                if (!b64) continue;
+
+                const base64Data = b64.replace(/^data:.*?base64,/, '');
+                const mimetype = mediaMsg.mimetype || 'image/jpeg';
+                const ext = (mimetype.split('/')[1] || 'jpg').split(';')[0] || 'jpg';
+                const filename = `temp_${Date.now()}_${i}.${ext}`;
+                const filepath = path.join(__dirname, filename);
+
+                fs.writeFileSync(filepath, base64Data, 'base64');
+                arquivosTemp.push(filepath);
+                argumentos.push(filepath);
+            } catch (errDl) {
+                console.error(`⚠️ Erro ao baixar mídia ${i + 1}:`, errDl.message);
+            }
+        }
+
+        // 2. Inclui eventuais códigos BR... digitados diretamente na legenda/mensagem
+        for (const cod of extraCodes) {
+            argumentos.push(cod);
+        }
+
+        if (argumentos.length === 0) {
+            await responderSegura(client, chatId, '❌ Não foi possível baixar as imagens enviadas. Tente enviar novamente.', replyToMsgId);
+            return;
+        }
+
+        console.log(`🚀 Processando lote com ${arquivosTemp.length} foto(s) e ${extraCodes.length} código(s) digitado(s) para ${chatId}...`);
+
+        await new Promise((resolve) => {
+            execFile(
+                PYTHON_PATH,
+                [SCRIPT_PATH, ...argumentos],
+                { maxBuffer: 10 * 1024 * 1024 },
+                async (error, stdout, stderr) => {
+                    for (const fp of arquivosTemp) {
+                        try {
+                            if (fs.existsSync(fp)) fs.unlinkSync(fp);
+                        } catch (_) {}
+                    }
+
+                    if (stderr && stderr.trim()) {
+                        console.warn('[PYTHON STDERR]', stderr.trim());
+                    }
+
+                    let output = (stdout || '').trim();
+                    if (!output && error) {
+                        output = '❌ Erro ao rodar script de AT: ' + error.message;
+                    } else if (!output) {
+                        output = '⚠️ O robô não retornou resultado. Tente novamente.';
+                    }
+
+                    await responderSegura(client, chatId, output, replyToMsgId);
+                    resolve();
+                }
+            );
+        });
+    } catch (e) {
+        for (const fp of arquivosTemp) {
+            try {
+                if (fs.existsSync(fp)) fs.unlinkSync(fp);
+            } catch (_) {}
+        }
+        console.error('ERRO INTERNO AO PROCESSAR LOTE:', e);
+        await responderSegura(client, chatId, '❌ Erro interno ao processar imagens: ' + e.message, replyToMsgId);
+    }
+}
+
+function agendarAlbum(client, key, chatId, mediaMsg, replyToMsgId, extraCodes = []) {
+    if (!pendingAlbumsByKey[key]) {
+        pendingAlbumsByKey[key] = {
+            chatId,
+            replyToMsgId,
+            mediaMsgs: [],
+            extraCodes: new Set(),
+            timer: null,
+        };
+    }
+
+    const album = pendingAlbumsByKey[key];
+    // Evita duplicar a mesma mensagem
+    if (mediaMsg && !album.mediaMsgs.some((m) => m.id === mediaMsg.id)) {
+        album.mediaMsgs.push(mediaMsg);
+    }
+    for (const c of extraCodes) album.extraCodes.add(c);
+
+    // Puxa fotos sem legenda que chegaram até 10s antes desta (caso o álbum chegue fora de ordem)
+    if (recentMediaByKey[key]) {
+        const agora = Date.now();
+        for (const item of recentMediaByKey[key]) {
+            if ((agora - item.time) <= 10000 && !album.mediaMsgs.some((m) => m.id === item.msgObj.id)) {
+                album.mediaMsgs.push(item.msgObj);
+            }
+        }
+        delete recentMediaByKey[key];
+    }
+
+    if (album.timer) clearTimeout(album.timer);
+    album.timer = setTimeout(() => {
+        const lotePronto = pendingAlbumsByKey[key];
+        delete pendingAlbumsByKey[key];
+        if (!lotePronto) return;
+        enfileirarLote(
+            client,
+            lotePronto.chatId,
+            lotePronto.replyToMsgId,
+            lotePronto.mediaMsgs,
+            Array.from(lotePronto.extraCodes)
+        );
+    }, TEMPO_ESPERA_ALBUM_MS);
+}
+
+// ==============================================================
+// INICIALIZAÇÃO WPPCONNECT + EXPRESS
+// ==============================================================
 wppconnect.create({
     session: 'whatsapp_bot',
     puppeteerOptions: {
         executablePath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
         headless: true,
-        args: ['--no-sandbox', '--disable-setuid-sandbox']
+        args: ['--no-sandbox', '--disable-setuid-sandbox'],
     },
     catchQR: (base64Qr, asciiQR) => {
         console.log(asciiQR);
         console.log('Escaneie o QR Code acima com seu WhatsApp!');
-    }
-}).then((client) => start(client))
-  .catch((error) => console.log('❌ Falha ao iniciar WppConnect:', error));
-
-const lastMediaByChat = {};
-
-async function processMedia(client, mediaMsg, chatId, textMsg = null) {
-    const replyToMsgId = textMsg ? textMsg.id : mediaMsg.id;
-    // Removido o log de "Processando foto" a pedido do usuário
-    
-    try {
-        const messageId = mediaMsg.id || mediaMsg; // Pega o ID com segurança
-        const b64 = await client.downloadMedia(messageId);
-        if (!b64) {
-            await client.reply(chatId, '❌ Não foi possível baixar a imagem da mensagem.', replyToMsgId);
-            return;
-        }
-
-        // Limpar cabecalho do base64 se existir
-        const base64Data = b64.replace(/^data:.*?base64,/, "");
-
-        const mimetype = mediaMsg.mimetype || 'image/jpeg';
-        const ext = mimetype.split('/')[1].split(';')[0] || 'jpg';
-        const filename = `temp_${Date.now()}.${ext}`;
-        const filepath = path.join(__dirname, filename);
-        
-        fs.writeFileSync(filepath, base64Data, 'base64');
-        
-        // Chamar Python script
-        const pythonPath = 'C:\\bots\\venv\\Scripts\\python.exe';
-        const scriptPath = 'C:\\bots\\shopee_at_automator.py';
-        
-        exec(`"${pythonPath}" "${scriptPath}" "${filepath}"`, async (error, stdout, stderr) => {
-            // Excluir a foto
-            if (fs.existsSync(filepath)) fs.unlinkSync(filepath);
-            
-            let output = stdout.trim();
-            if (!output && error) {
-                output = "❌ Erro ao rodar script: " + error.message;
-            } else if (!output) {
-                output = "⚠️ Não retornou nenhum resultado. Tente novamente.";
-            }
-            
-            // Responder no wpp
-            await client.reply(chatId, output, replyToMsgId);
-        });
-    } catch (e) {
-        console.error("ERRO INTERNO NO PROCESSMEDIA:", e);
-        await client.reply(chatId, '❌ Erro interno: ' + e.message, replyToMsgId);
-    }
-}
+    },
+}).then((client) => {
+    start(client);
+    startExpress(client);
+}).catch((error) => console.log('❌ Falha ao iniciar WppConnect:', error));
 
 function start(client) {
     console.log('✅ Robô do WhatsApp conectado e ouvindo mensagens!');
+    console.log(`🔒 Modo Teste PVD: ${MODO_TESTE_PVD ? 'ATIVO (somente ' + NUMEROS_TESTE_PVD.join(', ') + ')' : 'DESATIVADO (Produção)'}`);
 
     client.onAnyMessage(async (msg) => {
         try {
-            const chatId = msg.from;
-            // No WppConnect, mídias tem base64 no body. Temos que pegar o caption obrigatoriamente.
+            const msgIdStr = typeof msg.id === 'string' ? msg.id : (msg.id && msg.id._serialized ? msg.id._serialized : '');
+            if (msgIdStr && sentByBotIds.has(msgIdStr)) return;
+
+            const chatId = obterChatDestino(msg);
+            if (!chatAutorizado(msg, chatId)) return;
+
+            const senderKey = `${chatId}::${msg.author || msg.from || 'self'}`;
             const msgText = (msg.type === 'chat') ? (msg.body || '') : (msg.caption || '');
-            const temAKeyAt = /teste_at/i.test(msgText); // removido o \b para ser mais flexível
-            
-            // Log incondicional pra vermos O QUE está chegando, sem floodar com base64
-            let snippetBody = (msg.body && msg.body.length > 50) ? "[BASE64_MUITO_GRANDE]" : (msg.body || "");
-            console.log(`[LOG DEBUG] type=${msg.type}, isMedia=${msg.isMedia}, caption="${msg.caption}", body="${snippetBody}"`);
 
+            // Ignora respostas enviadas pelo próprio robô para nunca dar loop
+            if (msg.fromMe && REGEX_RESPOSTA_BOT.test(msgText.trim())) return;
 
-            // 1. É uma mensagem de mídia? (No WppConnect, mídias tem type image, video, document, etc)
-            if (msg.isMedia || msg.type === 'image' || msg.type === 'video' || msg.type === 'document') {
-                lastMediaByChat[chatId] = {
-                    msgId: msg.id,
-                    msgObj: msg,
-                    time: Date.now()
-                };
-                
-                if (temAKeyAt) {
-                    await processMedia(client, msg, chatId);
-                    delete lastMediaByChat[chatId];
+            const temGatilhoAt = REGEX_GATILHO_AT.test(msgText);
+            const codigosTexto = extrairCodigosBR(msgText);
+
+            const snippetBody = (msg.body && msg.body.length > 50) ? '[MIDIA/BASE64]' : (msg.body || '');
+            console.log(`[WPP] chat=${chatId} fromMe=${Boolean(msg.fromMe)} type=${msg.type} caption="${msg.caption || ''}" body="${snippetBody}"`);
+
+            // 1. Chegou uma FOTO
+            if (ehMidiaImagem(msg)) {
+                // Se já existe um álbum aguardando mais fotos desse remetente (mesma leva de fotos enviadas juntas!)
+                if (pendingAlbumsByKey[senderKey] && !temGatilhoAt) {
+                    agendarAlbum(client, senderKey, chatId, msg, pendingAlbumsByKey[senderKey].replyToMsgId);
+                    return;
                 }
-            } 
-            // 2. É texto e tem a palavra "teste_at"?
-            else if (temAKeyAt) {
+
+                // Se a foto já veio com a legenda gatilho (ex: "AT" ou "#AT" ou "teste_at")
+                if (temGatilhoAt) {
+                    agendarAlbum(client, senderKey, chatId, msg, msg.id, codigosTexto);
+                    return;
+                }
+
+                // Foto sem legenda: guarda no buffer recente caso venha outra foto com legenda ou texto "AT" logo em seguida
+                limparFotosAntigas(senderKey);
+                if (!recentMediaByKey[senderKey]) recentMediaByKey[senderKey] = [];
+                recentMediaByKey[senderKey].push({ msgObj: msg, time: Date.now() });
+                return;
+            }
+
+            // 2. Chegou mensagem de TEXTO com o gatilho ("AT", "#AT", "teste_at")
+            if (msg.type === 'chat' && temGatilhoAt) {
+                // 2A. Respondeu marcando uma foto específica
                 if (msg.quotedMsgId) {
                     const quotedMsg = await client.getMessageById(msg.quotedMsgId);
-                    if (quotedMsg && (quotedMsg.isMedia || quotedMsg.type === 'image' || quotedMsg.type === 'video' || quotedMsg.type === 'document')) {
-                        await processMedia(client, quotedMsg, chatId, msg);
+                    if (quotedMsg && ehMidiaImagem(quotedMsg)) {
+                        enfileirarLote(client, chatId, msg.id, [quotedMsg], codigosTexto);
                         return;
                     }
                 }
-                
-                const lastMedia = lastMediaByChat[chatId];
-                if (lastMedia && (Date.now() - lastMedia.time) < 120000) {
-                    await processMedia(client, lastMedia.msgObj, chatId, msg);
-                    delete lastMediaByChat[chatId];
+
+                // 2B. Enviou 1 ou várias fotos sem legenda nos últimos 2 minutos e agora mandou "AT"
+                limparFotosAntigas(senderKey);
+                const fotosRecentes = (recentMediaByKey[senderKey] || []).map((i) => i.msgObj);
+                delete recentMediaByKey[senderKey];
+
+                if (fotosRecentes.length > 0 || codigosTexto.length > 0) {
+                    enfileirarLote(client, chatId, msg.id, fotosRecentes, codigosTexto);
                 }
             }
         } catch (e) {
             console.error('Error handling message', e);
         }
+    });
+}
+
+function startExpress(client) {
+    app.post('/send_message', async (req, res) => {
+        try {
+            const { chatId, message } = req.body;
+            if (!chatId || !message) return res.status(400).json({ error: 'chatId e message sao obrigatorios' });
+            await client.sendText(chatId, message);
+            res.json({ success: true });
+        } catch (error) {
+            res.status(500).json({ success: false, error: error.message });
+        }
+    });
+
+    app.post('/send_image', async (req, res) => {
+        try {
+            const { chatId, imagePath, caption } = req.body;
+            if (!chatId || !imagePath) return res.status(400).json({ error: 'chatId e imagePath sao obrigatorios' });
+            await client.sendImage(chatId, imagePath, 'image.png', caption || '');
+            res.json({ success: true });
+        } catch (error) {
+            res.status(500).json({ success: false, error: error.message });
+        }
+    });
+
+    app.listen(3001, () => {
+        console.log('✅ API Express rodando na porta 3001 (WhatsApp Bot API)');
     });
 }

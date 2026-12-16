@@ -1,11 +1,15 @@
 import os
+import re
 import sys
 import time
 from datetime import datetime
 
 # Força o print a usar UTF-8 no Windows para suportar emojis
-if sys.stdout.encoding != 'utf-8':
-    sys.stdout.reconfigure(encoding='utf-8')
+if sys.stdout and getattr(sys.stdout, "encoding", "").lower() != "utf-8":
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
 
 import cv2
 import zxingcpp
@@ -13,163 +17,715 @@ from playwright.sync_api import sync_playwright
 
 USER_DATA_DIR = r"C:\PerfilBotShopee"
 
+# ==============================================================
+# EXCEÇÕES DE STATUS (adicione aqui os status que NÃO devem ser
+# recebidos automaticamente na base nem gerar AT)
+# ==============================================================
+STATUS_EXCECOES = [
+    # Exemplos (descomente/adicione conforme forem aparecendo):
+    # "lost",
+    # "extraviado",
+    # "damaged",
+    # "avariado",
+]
+
+
+def _normalizar_codigo_br(texto):
+    if not texto:
+        return None
+    m = re.search(r"\bBR[A-Z0-9]{10,20}\b", str(texto).strip().upper())
+    return m.group(0) if m else None
+
+
 def extrair_codigo_barras(caminho_imagem):
+    """
+    Lê o código de barras BR... de uma foto da etiqueta.
+    Tenta múltiplas transformações e rotações (0°, 90°, 180°, 270°) para lidar
+    com fotos enviadas de lado ou comprimidas pelo WhatsApp.
+    """
     try:
         imagem = cv2.imread(caminho_imagem)
-        if imagem is None: return None
-        
-        def validar_texto(texto):
-            return texto.startswith("BR") and len(texto) > 10
+        if imagem is None:
+            return None
 
-        # Tentativa 1: Zxing original
-        for res in zxingcpp.read_barcodes(imagem):
-            if validar_texto(res.text): return res.text
-            
-        # Transformações para facilitar a leitura se a imagem original falhou
-        gray = cv2.cvtColor(imagem, cv2.COLOR_BGR2GRAY)
-        
-        # Tentativa 2: Zxing em Escala de Cinza
-        for res in zxingcpp.read_barcodes(gray):
-            if validar_texto(res.text): return res.text
-            
-        # Tentativa 3: Limiarização (Threshold Otsu)
-        _, thresh = cv2.threshold(gray, 128, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
-        for res in zxingcpp.read_barcodes(thresh):
-            if validar_texto(res.text): return res.text
-            
-        # Tentativa 4: Redimensionar imagem
-        scale_percent = 50
-        width = int(gray.shape[1] * scale_percent / 100)
-        height = int(gray.shape[0] * scale_percent / 100)
-        resized = cv2.resize(gray, (width, height), interpolation=cv2.INTER_AREA)
-        for res in zxingcpp.read_barcodes(resized):
-            if validar_texto(res.text): return res.text
+        def tentar_zxing(img_var):
+            try:
+                for res in zxingcpp.read_barcodes(img_var):
+                    cod = _normalizar_codigo_br(res.text)
+                    if cod:
+                        return cod
+            except Exception:
+                pass
+            return None
 
-        # Tentativa 5: OpenCV Barcode Detector Nativo
-        try:
-            bd = cv2.barcode.BarcodeDetector()
-            retval, decoded_info, decoded_type, points = bd.detectAndDecode(imagem)
-            if retval and decoded_info:
-                for info in decoded_info:
-                    if validar_texto(info): return info
-                    
-            retval, decoded_info, decoded_type, points = bd.detectAndDecode(gray)
-            if retval and decoded_info:
-                for info in decoded_info:
-                    if validar_texto(info): return info
-        except:
-            pass
+        def tentar_variantes(img_base):
+            # 1. Original
+            cod = tentar_zxing(img_base)
+            if cod:
+                return cod
 
-        # Falhou em todas as tentativas
+            # 2. Escala de cinza
+            gray = cv2.cvtColor(img_base, cv2.COLOR_BGR2GRAY) if len(img_base.shape) == 3 else img_base
+            cod = tentar_zxing(gray)
+            if cod:
+                return cod
+
+            # 3. Contraste adaptativo (CLAHE) — ajuda muito em fotos escuras/com reflexo
+            try:
+                clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+                enhanced = clahe.apply(gray)
+                cod = tentar_zxing(enhanced)
+                if cod:
+                    return cod
+            except Exception:
+                pass
+
+            # 4. Limiarização Otsu
+            try:
+                _, thresh = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+                cod = tentar_zxing(thresh)
+                if cod:
+                    return cod
+            except Exception:
+                pass
+
+            # 5. Redimensionar (50% e 150%)
+            for scale in (0.5, 1.5):
+                try:
+                    w = max(1, int(gray.shape[1] * scale))
+                    h = max(1, int(gray.shape[0] * scale))
+                    resized = cv2.resize(gray, (w, h), interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC)
+                    cod = tentar_zxing(resized)
+                    if cod:
+                        return cod
+                except Exception:
+                    pass
+
+            # 6. OpenCV Barcode Detector nativo
+            try:
+                bd = cv2.barcode.BarcodeDetector()
+                for cand_img in (img_base, gray):
+                    retval, decoded_info, _, _ = bd.detectAndDecode(cand_img)
+                    if retval and decoded_info:
+                        for info in decoded_info:
+                            cod = _normalizar_codigo_br(info)
+                            if cod:
+                                return cod
+            except Exception:
+                pass
+
+            return None
+
+        # Tenta na orientação original e depois rotacionada (fotos na horizontal/ponta-cabeça)
+        rotacoes = [
+            imagem,
+            cv2.rotate(imagem, cv2.ROTATE_90_CLOCKWISE),
+            cv2.rotate(imagem, cv2.ROTATE_90_COUNTERCLOCKWISE),
+            cv2.rotate(imagem, cv2.ROTATE_180),
+        ]
+        for img_rot in rotacoes:
+            cod = tentar_variantes(img_rot)
+            if cod:
+                return cod
+
         return None
     except Exception as e:
-        print(f"Erro ao extrair código de barras: {e}")
+        print(f"Erro ao extrair código de barras: {e}", file=sys.stderr)
         return None
 
-def gerar_at_shopee(codigo_rastreio):
+
+def _classificar_texto_status(texto_status):
     """
-    Retorna (sucesso_booleano, mensagem_para_o_usuario)
+    Classifica o status mais recente do pedido SPX segundo as regras operacionais:
+      - 'delivered'        -> informar quem baixou
+      - 'delivering'       -> informar em qual app/entregador está
+      - 'intercept_return' -> informar para devolver na base
+      - 'hub_received'     -> criar AT diretamente
+      - 'excecao'          -> status na lista STATUS_EXCECOES
+      - 'outro'            -> receber na base e criar AT
     """
+    t = re.sub(r"\s+", " ", str(texto_status or "").strip())
+    tl = t.lower()
+    if not tl:
+        return None
+
+    # 1. Exceções personalizadas
+    for exc in STATUS_EXCECOES:
+        if exc and exc.strip().lower() in tl:
+            return "excecao"
+
+    # 2. Intercept / Return (antes de outros para não cair em "outro")
+    if any(k in tl for k in [
+        "intercept", "interceptad", "interceptaç", "interceptac",
+        "return", "returned", "retorno", "devoluç", "devoluc", "devolvid",
+        "back_to_sender", "back to sender", "rts",
+    ]):
+        return "intercept_return"
+
+    # 3. Delivered (Entregue) — verificar ANTES de delivering porque "delivered" contém "deliver"
+    # (usa \bsigned\b para não casar com "Hub_Assigned"!)
+    if (
+        any(k in tl for k in [
+            "delivered", "entregue", "entrega concluída", "entrega concluida",
+            "delivery_done", "pod_uploaded",
+        ])
+        or bool(re.search(r"\bsigned\b", tl))
+    ) and "undelivered" not in tl and "não entregue" not in tl and "nao entregue" not in tl:
+        return "delivered"
+
+    # 4. Delivering (Em rota / Em entrega)
+    if any(k in tl for k in [
+        "delivering", "em entrega", "em rota", "saiu para entrega",
+        "out for delivery", "delivery_ongoing", "hub_delivering",
+    ]):
+        return "delivering"
+
+    # 5. Hub_Received (Recebido no Hub)
+    if any(k in tl for k in [
+        "hub_received", "hub received", "recebido no hub", "recebido na base",
+    ]):
+        return "hub_received"
+
+    return None
+
+
+def _extrair_responsavel_do_bloco(texto_bloco):
+    """Extrai nome do motorista/operador/app de um texto de evento ou detalhes do SPX."""
+    if not texto_bloco:
+        return ""
+
+    padroes = [
+        r"(?:motorista|entregador|driver(?:\s*name)?|operador|operator|respons[áa]vel|entregue\s*por|delivered\s*by|baixado\s*por)\s*[:\-]?\s*([A-ZÀ-ÿa-z][A-ZÀ-ÿa-z0-9\s\.\-\(\)]{2,60})",
+        r"\[([^\]]{3,50})\]",
+    ]
+    for padrao in padroes:
+        m = re.search(padrao, texto_bloco, re.IGNORECASE)
+        if m:
+            candidato = re.sub(r"\s+", " ", m.group(1)).strip(" -|:,;")
+            # Evita capturar termos genéricos de sistema
+            if candidato and not re.match(r"^(spx|hub|soc|xpt|br\d+|at\d+|sim|não|nao|normal|none|null)$", candidato, re.IGNORECASE):
+                return candidato
+    return ""
+
+
+def _extrair_info_pedido_spx(page, codigo_rastreio):
+    """
+    Abre os detalhes do pedido no SPX e retorna:
+    {
+        "logado": bool,
+        "categoria": "delivering" | "delivered" | "intercept_return" | "hub_received" | "excecao" | "outro" | "nao_encontrado",
+        "status_bruto": str,
+        "responsavel": str,
+        "at_atual": str,
+        "detalhe_evento": str,
+    }
+    """
+    url = (
+        f"https://spx.shopee.com.br/#/orderDetail/{codigo_rastreio}/sender_info"
+        f"?originUrl=%2ForderTracking&module=am_hubDeliveryManagement&stationType=AM_HUB"
+    )
+    page.goto(url, wait_until="domcontentloaded")
+    page.wait_for_timeout(2000)
+
+    # Checa se a sessão SPX expirou
+    url_atual = (page.url or "").lower()
+    if "login" in url_atual or "signin" in url_atual:
+        return {"logado": False, "categoria": "nao_logado", "status_bruto": "", "responsavel": "", "at_atual": "", "detalhe_evento": ""}
+
+    try:
+        page.locator(".order-tracking-box").first.wait_for(state="visible", timeout=15000)
+    except Exception:
+        pass
+    page.wait_for_timeout(2500)
+
+    dados_dom = page.evaluate(r'''() => {
+        const clean = s => (s || '').replace(/\s+/g, ' ').trim();
+
+        // 1. Tenta ler status principal exibido no topo/cabeçalho do pedido
+        const headerStatusSelectors = [
+            '.order-status', '.status-tag', '.ssc-tag',
+            '[class*="order-status"]', '[class*="orderStatus"]', '[class*="status-text"]'
+        ];
+        const headerStatuses = [];
+        for (const sel of headerStatusSelectors) {
+            for (const el of document.querySelectorAll(sel)) {
+                const t = clean(el.innerText);
+                if (t && t.length <= 80) headerStatuses.push(t);
+            }
+        }
+
+        // 2. Lê itens da caixa de rastreio (mais recente primeiro!)
+        const trackingBox = document.querySelector('.order-tracking-box');
+        const trackingLines = trackingBox
+            ? (trackingBox.innerText || '').split('\n').map(l => l.trim()).filter(Boolean)
+            : [];
+
+        // Tenta pegar especificamente o 1º item/nó da timeline
+        let primeiroEvento = '';
+        if (trackingBox) {
+            const firstItem = trackingBox.querySelector('.ssc-timeline-item, .el-timeline-item, li, [class*="timeline-item"], [class*="track-item"]');
+            if (firstItem) {
+                primeiroEvento = clean(firstItem.innerText);
+            } else {
+                primeiroEvento = trackingLines.slice(0, 6).join(' | ');
+            }
+        }
+
+        // 3. Lê pares label -> valor nos formulários da página (Motorista, Operador, Status, AT, etc.)
+        const campos = {};
+        const formItems = document.querySelectorAll('.ssc-form-item, .el-form-item, [class*="info-item"], [class*="detail-item"], tr');
+        for (const item of formItems) {
+            const labelEl = item.querySelector('label, .label, [class*="label"], th');
+            const valEl = item.querySelector('.ssc-form-item-content, .value, [class*="content"], [class*="value"], td:last-child');
+            if (labelEl && valEl) {
+                const k = clean(labelEl.innerText).replace(/:$/, '');
+                const v = clean(valEl.innerText);
+                if (k && v && k.length < 60 && v.length < 150) {
+                    campos[k] = v;
+                }
+            }
+        }
+
+        // 4. Procura código AT atual na página
+        const bodyText = document.body ? (document.body.innerText || '') : '';
+        const atMatches = bodyText.match(/AT202\d{8,16}[A-Z0-9]*/g) || [];
+
+        return {
+            headerStatuses,
+            trackingLines: trackingLines.slice(0, 25),
+            primeiroEvento,
+            campos,
+            atAtual: atMatches.length ? atMatches[0] : '',
+            hasTrackingBox: Boolean(trackingBox),
+            bodySnippet: clean(bodyText).slice(0, 400)
+        };
+    }''')
+
+    campos = dados_dom.get("campos") or {}
+    tracking_lines = dados_dom.get("trackingLines") or []
+    primeiro_evento = dados_dom.get("primeiroEvento") or ""
+    header_statuses = dados_dom.get("headerStatuses") or []
+    at_atual = dados_dom.get("atAtual") or ""
+
+    # Se não encontrou o pedido no SPX
+    if not dados_dom.get("hasTrackingBox") and not campos and not header_statuses:
+        return {
+            "logado": True,
+            "categoria": "nao_encontrado",
+            "status_bruto": "Pedido não encontrado no SPX",
+            "responsavel": "",
+            "at_atual": "",
+            "detalhe_evento": "",
+        }
+
+    # Extrai status mais recente: 1º evento da timeline -> campos de status -> tags do header
+    status_bruto = ""
+    categoria = None
+
+    # A) Primeiro verifica no bloco do evento mais recente da timeline (evita pegar status antigo de baixo!)
+    if primeiro_evento:
+        cat = _classificar_texto_status(primeiro_evento)
+        if cat:
+            categoria = cat
+            status_bruto = primeiro_evento[:120]
+
+    # B) Se não classificou no 1º bloco, olha os campos de Status no cabeçalho/detalhes
+    if not categoria:
+        for k, v in campos.items():
+            if any(tok in k.lower() for tok in ["status", "estado"]):
+                cat = _classificar_texto_status(v)
+                if cat:
+                    categoria = cat
+                    status_bruto = v
+                    break
+                if not status_bruto:
+                    status_bruto = v
+
+    # C) Tenta tags do cabeçalho
+    if not categoria:
+        for hs in header_statuses:
+            cat = _classificar_texto_status(hs)
+            if cat:
+                categoria = cat
+                status_bruto = hs
+                break
+
+    # D) Olha as 4 primeiras linhas da caixa de rastreio (mais recente no topo)
+    if not categoria:
+        for linha in tracking_lines[:6]:
+            cat = _classificar_texto_status(linha)
+            if cat:
+                categoria = cat
+                status_bruto = linha
+                break
+        if not status_bruto and tracking_lines:
+            status_bruto = tracking_lines[0]
+
+    if not categoria:
+        categoria = "outro"
+
+    # Extrai quem está com o pedido (Delivering) ou quem baixou (Delivered)
+    responsavel = ""
+    if categoria in ("delivering", "delivered"):
+        # 1. Tenta nos campos estruturados da página atual
+        chaves_prioritarias = (
+            ["motorista", "driver name", "driver", "entregador", "operador", "operator", "responsável", "responsavel", "baixado por"]
+            if categoria == "delivered"
+            else ["motorista", "driver name", "driver", "entregador", "responsável", "responsavel", "operador", "operator"]
+        )
+        for chave_alvo in chaves_prioritarias:
+            for k, v in campos.items():
+                if chave_alvo in k.lower() and v and v not in ("-", "--", "N/A", "0"):
+                    responsavel = v
+                    break
+            if responsavel:
+                break
+
+        # 2. Tenta extrair direto do texto do evento mais recente na caixa de rastreio
+        if not responsavel:
+            responsavel = _extrair_responsavel_do_bloco(primeiro_evento)
+        if not responsavel:
+            responsavel = _extrair_responsavel_do_bloco(" | ".join(tracking_lines[:8]))
+
+        # 3. Se ainda não achou, tenta abrir a aba "Informações de entrega" / "Delivery Info" ou "Informações da tarefa"
+        if not responsavel:
+            for nome_aba in ["Informações de entrega", "Delivery Info", "Entrega", "Informações do pedido", "Order Info"]:
+                try:
+                    aba = page.locator("div.ssc-tabs-tab", has_text=re.compile(nome_aba, re.IGNORECASE)).first
+                    if aba.count() > 0 and aba.is_visible(timeout=800):
+                        aba.click(force=True)
+                        page.wait_for_timeout(1200)
+                        achado = page.evaluate(r'''() => {
+                            const clean = s => (s || '').replace(/\s+/g, ' ').trim();
+                            for (const item of document.querySelectorAll('.ssc-form-item, .el-form-item, [class*="info-item"], tr')) {
+                                const lbl = item.querySelector('label, .label, [class*="label"], th');
+                                const val = item.querySelector('.ssc-form-item-content, .value, [class*="content"], [class*="value"], td:last-child');
+                                if (!lbl || !val) continue;
+                                const k = clean(lbl.innerText).toLowerCase();
+                                const v = clean(val.innerText);
+                                if ((k.includes('motorista') || k.includes('driver') || k.includes('entregador') || k.includes('operador')) && v && v !== '-' && v !== '0') {
+                                    return v;
+                                }
+                            }
+                            return '';
+                        }''')
+                        if achado:
+                            responsavel = achado
+                            break
+                except Exception:
+                    continue
+
+    return {
+        "logado": True,
+        "categoria": categoria,
+        "status_bruto": status_bruto or "Desconhecido",
+        "responsavel": responsavel,
+        "at_atual": at_atual,
+        "detalhe_evento": primeiro_evento[:160],
+    }
+
+
+def _receber_pacote_na_base(page, codigo_rastreio):
+    """Realiza o Recebimento na Base (Hub Receive) no SPX para o pacote informado."""
+    urls_recebimento = [
+        "https://spx.shopee.com.br/#/generalReceiveTaskOps/singleReceiveNew",
+        "https://spx.shopee.com.br/#/generalReceiveTaskOps/singleReceiveNew/RT202610053JWUA",
+    ]
+    seletor_input = (
+        "input[placeholder='Por favor, insira'], "
+        "input[placeholder*='insira' i], "
+        "input[placeholder*='escaneie' i], "
+        "input[placeholder*='enter' i], "
+        "input[placeholder*='scan' i]"
+    )
+
+    input_rec = None
+    for url_rec in urls_recebimento:
+        try:
+            page.goto(url_rec, wait_until="domcontentloaded")
+            page.wait_for_timeout(2000)
+            cand = page.locator(seletor_input).first
+            if cand.count() > 0 and cand.is_visible(timeout=5000):
+                input_rec = cand
+                break
+        except Exception:
+            continue
+
+    if input_rec is None:
+        return False, "Tela de Recebimento na Base não abriu (campo de bipagem não encontrado)."
+
+    input_rec.fill(codigo_rastreio)
+    input_rec.press("Enter")
+    page.wait_for_timeout(3000)
+
+    try:
+        toast = page.locator(".ssc-toast, .el-message, .ssc-message").filter(
+            has_text=re.compile(r"erro|fail|já|already|cannot|não pode|nao pode|inválid|invalid", re.IGNORECASE)
+        ).first
+        if toast.count() > 0 and toast.is_visible(timeout=1000):
+            return False, toast.inner_text().strip()
+    except Exception:
+        pass
+
+    return True, "OK"
+
+
+def _criar_at_para_codigos(page, codigos_elegiveis):
+    """
+    Cria UMA tarefa de atribuição (AT) contendo todos os códigos elegíveis do lote.
+    Retorna: (at_code, set_aceitos, dict_erros_por_codigo)
+    """
+    aceitos = set()
+    erros = {}
+
+    if not codigos_elegiveis:
+        return None, aceitos, erros
+
+    page.goto("https://spx.shopee.com.br/#/delivery-assignment/list", wait_until="domcontentloaded")
+
+    btn_criar_at = page.locator("button", has_text=re.compile(r"Criar tarefa de atribuição|Create Assignment Task", re.IGNORECASE)).first
+    btn_criar_at.wait_for(state="visible", timeout=20000)
+    btn_criar_at.click()
+    page.wait_for_timeout(1200)
+
+    btn_enviar = page.locator("button.ssc-react-button-primary, button.ssc-btn-type-primary").filter(
+        has_text=re.compile(r"Enviar|Submit|Confirmar", re.IGNORECASE)
+    ).last
+    btn_enviar.wait_for(state="visible", timeout=10000)
+    btn_enviar.click(force=True)
+
+    input_new_order = page.locator(
+        "input[placeholder='Por favor, escaneie ou insira SPX TN/TO'], "
+        "input[placeholder*='SPX TN' i], "
+        "input[placeholder*='escaneie' i]"
+    ).first
+    input_new_order.wait_for(state="visible", timeout=15000)
+
+    for codigo in codigos_elegiveis:
+        try:
+            input_new_order.fill("")
+            input_new_order.fill(codigo)
+            input_new_order.press("Enter")
+            page.wait_for_timeout(2500)
+
+            erro_toast = ""
+            try:
+                toast = page.locator(".ssc-toast, .el-message, .ssc-message").filter(
+                    has_text=re.compile(r"erro|fail|já|already|cannot|não pode|nao pode|vinculado|invalid", re.IGNORECASE)
+                ).first
+                if toast.count() > 0 and toast.is_visible(timeout=800):
+                    erro_toast = toast.inner_text().strip()
+            except Exception:
+                pass
+
+            esta_na_tabela = False
+            for seletor in ("td", "tr", "div.cell"):
+                if page.locator(f"{seletor}:has-text('{codigo}')").count() > 0:
+                    esta_na_tabela = True
+                    break
+
+            if esta_na_tabela:
+                aceitos.add(codigo)
+            else:
+                erros[codigo] = erro_toast or "Shopee não adicionou este pacote na AT."
+        except Exception as e_cod:
+            erros[codigo] = f"Erro ao bipar na AT: {e_cod}"
+
+    if not aceitos:
+        return None, aceitos, erros
+
+    btn_concluido = page.locator("button", has_text=re.compile(r"Concluído|Complete|Finish", re.IGNORECASE)).first
+    btn_concluido.click()
+    page.wait_for_timeout(2500)
+
+    at_code = None
+    try:
+        txt_tarefa = page.locator("span", has_text=re.compile(r"ID de tarefa atribuída|Assignment Task ID", re.IGNORECASE)).locator("..").first.inner_text()
+        m_at = re.search(r"AT202\d{8,16}[A-Z0-9]*", txt_tarefa)
+        if m_at:
+            at_code = m_at.group(0)
+    except Exception:
+        pass
+
+    if not at_code:
+        ats = re.findall(r"AT202\d{8,16}[A-Z0-9]*", page.content())
+        if ats:
+            at_code = ats[0]
+
+    return at_code, aceitos, erros
+
+
+def processar_lote_shopee(entradas):
+    """
+    Processa 1 ou várias entradas (caminhos de imagens ou códigos BR... digitados)
+    em UMA única sessão do Playwright.
+    Retorna: (sucesso_geral: bool, mensagem_formatada_whatsapp: str)
+    """
+    itens_entrada = []
+    codigos_vistos = set()
+
+    for idx, entrada in enumerate(entradas, 1):
+        entrada_str = str(entrada or "").strip()
+        if not entrada_str:
+            continue
+
+        # Aceita tanto código BR... direto quanto caminho de arquivo de imagem
+        cod_direto = _normalizar_codigo_br(entrada_str) if not os.path.exists(entrada_str) else None
+        if cod_direto:
+            if cod_direto in codigos_vistos:
+                continue
+            codigos_vistos.add(cod_direto)
+            itens_entrada.append({"idx": idx, "codigo": cod_direto, "erro_leitura": None})
+        else:
+            cod_lido = extrair_codigo_barras(entrada_str)
+            if not cod_lido:
+                itens_entrada.append({
+                    "idx": idx,
+                    "codigo": None,
+                    "erro_leitura": f"❌ *Foto {idx}:* Não consegui ler o código de barras (`BR...`). Tire uma foto mais nítida/reta ou envie o código digitado.",
+                })
+            elif cod_lido not in codigos_vistos:
+                codigos_vistos.add(cod_lido)
+                itens_entrada.append({"idx": idx, "codigo": cod_lido, "erro_leitura": None})
+
+    codigos_validos = [it["codigo"] for it in itens_entrada if it["codigo"]]
+    if not codigos_validos:
+        linhas_erro = [it["erro_leitura"] for it in itens_entrada if it["erro_leitura"]]
+        return False, "\n".join(linhas_erro) or "❌ Nenhum código de barras `BR...` foi identificado nas imagens."
+
+    resultados = {}  # codigo -> dict(msg=..., ok=...)
+    elegiveis_at = []
+    origem_elegivel = {}  # codigo -> "Hub_Received" | "Recebido na base"
+
     with sync_playwright() as p:
         browser = p.chromium.launch_persistent_context(
             user_data_dir=USER_DATA_DIR,
             headless=False,
-            accept_downloads=True
+            accept_downloads=True,
         )
-        page = browser.pages[0]
+        page = browser.pages[0] if browser.pages else browser.new_page()
+
         try:
-            page.goto(f"https://spx.shopee.com.br/#/orderDetail/{codigo_rastreio}/sender_info?originUrl=%2ForderTracking&module=am_hubDeliveryManagement&stationType=AM_HUB", wait_until="domcontentloaded")
-            
-            try:
-                page.locator(".order-tracking-box").wait_for(state="visible", timeout=15000)
-            except:
-                pass
+            # 1. Consulta o status de cada pacote do lote
+            for codigo in codigos_validos:
+                info = _extrair_info_pedido_spx(page, codigo)
 
-            page.wait_for_timeout(3000)
-            
-            status = ""
-            texto_pagina = page.content()
-            if "SOC_LHTransported" in texto_pagina or "SOC_LHTransporting" in texto_pagina:
-                status = "Transporte"
-            elif "Entregue" in texto_pagina:
-                status = "Entregue"
-            elif "Atribuído" in texto_pagina or "Allocated" in texto_pagina or "Assigned" in texto_pagina:
-                status = "Atribuído"
-            elif "Entrega" in texto_pagina or "Hub_Received" in texto_pagina:
-                status = "Recebido no Hub"
-            
-            import re
-            if status == "Transporte":
-                return False, f"⚠️ O pacote `{codigo_rastreio}` está em transporte. Receba na base primeiro e tente novamente!"
-            elif status == "Atribuído":
-                ats = re.findall(r'AT202\d{10,15}[A-Z]*', texto_pagina)
-                at_existente = ats[0] if ats else "outra tarefa"
-                return False, f"⚠️ O pacote `{codigo_rastreio}` JÁ ESTÁ na {at_existente}! Você precisa receber na base (Hub Receive) para retirá-lo dessa AT antes de criar uma nova."
-            elif status == "":
-                return False, f"⚠️ Não foi possível confirmar se o pacote `{codigo_rastreio}` está Recebido no Hub. Faça o tratamento manual."
-            
-            page.goto("https://spx.shopee.com.br/#/delivery-assignment/list", wait_until="domcontentloaded")
-            
-            btn_criar_at = page.locator("button", has_text="Criar tarefa de atribuição")
-            btn_criar_at.wait_for(state="visible", timeout=15000)
-            btn_criar_at.click()
-            
-            page.wait_for_timeout(1000) # Aguarda o pop-up abrir
-            
-            # Clicar direto no botão Enviar sem mexer na data
-            btn_enviar = page.locator("button.ssc-react-button-primary", has_text="Enviar").last
-            btn_enviar.wait_for(state="visible", timeout=10000)
-            btn_enviar.click(force=True)
-            
-            input_new_order = page.locator("input[placeholder='Por favor, escaneie ou insira SPX TN/TO']").first
-            input_new_order.wait_for(state="visible", timeout=15000)
-            input_new_order.fill(codigo_rastreio)
-            input_new_order.press("Enter")
-            
-            page.wait_for_timeout(3000)
-            
-            # Verifica se o código foi adicionado verificando se ainda existe uma mensagem de erro
-            texto_modal = page.content()
-            if "erro" in texto_modal.lower() or "already" in texto_modal.lower() or "vinculado" in texto_modal.lower() or "não pode ser" in texto_modal.lower():
-                return False, f"⚠️ O Shopee recusou o pacote `{codigo_rastreio}` na criação da AT (pode não estar na base ou já estar em outra AT). AT cancelada."
-            
-            # Checar se o código de rastreio está na tabela
-            if page.locator(f"text={codigo_rastreio}").count() == 0:
-                return False, f"⚠️ O pacote `{codigo_rastreio}` não foi adicionado à AT pelo Shopee. AT cancelada para evitar AT vazia."
-            
-            btn_concluido = page.locator("button", has_text="Concluído").first
-            btn_concluido.click()
-            
-            page.wait_for_timeout(2000)
-            
-            try:
-                txt_tarefa = page.locator("span", has_text="ID de tarefa atribuída:").locator("..").inner_text()
-                at_code = txt_tarefa.split(":")[-1].strip()
-                if at_code.startswith("AT"):
-                    return True, f"✅ SUCESSO! O pacote `{codigo_rastreio}` foi colocado na tarefa {at_code}"
-            except:
-                pass
-            
-            texto_pagina = page.content()
-            ats = re.findall(r'AT202\d{10,15}[A-Z]*', texto_pagina)
-            if ats:
-                return True, f"✅ SUCESSO! O pacote `{codigo_rastreio}` foi colocado na tarefa {ats[0]}"
+                if not info.get("logado", True):
+                    return False, "🔒 *Sessão da Shopee SPX expirada!* Faça login novamente no perfil do bot (`C:\\PerfilBotShopee`) e tente de novo."
 
-            return False, f"⚠️ A tarefa foi criada para o pacote `{codigo_rastreio}`, mas não consegui capturar o código AT. Verifique no sistema."
+                cat = info["categoria"]
+                status_bruto = info["status_bruto"]
+                responsavel = info["responsavel"]
+                at_atual = info["at_atual"]
+
+                if cat == "nao_encontrado":
+                    resultados[codigo] = {
+                        "ok": False,
+                        "linha": f"⚠️ `{codigo}`\nNão encontrado no SPX. Confira o código.",
+                    }
+
+                elif cat == "delivering":
+                    quem = f"*{responsavel}*" if responsavel else "*(motorista/app não identificado na tela — conferir no SPX)*"
+                    extra_at = f" | Tarefa: `{at_atual}`" if at_atual else ""
+                    resultados[codigo] = {
+                        "ok": True,
+                        "linha": f"🚚 `{codigo}`\n*Em Rota (Delivering):* está no app de {quem}{extra_at}.",
+                    }
+
+                elif cat == "delivered":
+                    quem = f"*{responsavel}*" if responsavel else "*(responsável não visível na tela — conferir no SPX)*"
+                    resultados[codigo] = {
+                        "ok": True,
+                        "linha": f"✅ `{codigo}`\n*Já Entregue (Delivered):* baixado por {quem}.",
+                    }
+
+                elif cat == "intercept_return":
+                    resultados[codigo] = {
+                        "ok": True,
+                        "linha": f"↩️ `{codigo}`\n*Intercept / Return ({status_bruto}):* *DEVOLVER NA BASE!* Não entregar.",
+                    }
+
+                elif cat == "excecao":
+                    resultados[codigo] = {
+                        "ok": False,
+                        "linha": f"⛔ `{codigo}`\n*Status em exceção ({status_bruto}):* encaminhar para tratamento manual da base.",
+                    }
+
+                elif cat == "hub_received":
+                    elegiveis_at.append(codigo)
+                    origem_elegivel[codigo] = "Hub_Received"
+
+                else:
+                    # Qualquer outro status -> Receber na base e depois criar AT
+                    ok_rec, msg_rec = _receber_pacote_na_base(page, codigo)
+                    if ok_rec:
+                        elegiveis_at.append(codigo)
+                        origem_elegivel[codigo] = f"Recebido na base (era: {status_bruto})"
+                    else:
+                        resultados[codigo] = {
+                            "ok": False,
+                            "linha": f"⚠️ `{codigo}`\nStatus *{status_bruto}* — falha ao receber na base: {msg_rec}",
+                        }
+
+            # 2. Cria UMA única AT agrupando todos os pacotes elegíveis deste envio
+            if elegiveis_at:
+                at_code, aceitos, erros_at = _criar_at_para_codigos(page, elegiveis_at)
+                for codigo in elegiveis_at:
+                    if codigo in aceitos:
+                        if at_code:
+                            resultados[codigo] = {
+                                "ok": True,
+                                "linha": f"✅ `{codigo}`\n*AT Criada:* `{at_code}` _({origem_elegivel[codigo]})_",
+                            }
+                        else:
+                            resultados[codigo] = {
+                                "ok": False,
+                                "linha": f"⚠️ `{codigo}`\nAdicionado à AT, mas não consegui ler o código da AT na tela. Verifique no SPX.",
+                            }
+                    else:
+                        motivo_err = erros_at.get(codigo, "Recusado pelo SPX.")
+                        resultados[codigo] = {
+                            "ok": False,
+                            "linha": f"⚠️ `{codigo}`\nNão foi possível incluir na AT: {motivo_err}",
+                        }
 
         except Exception as e:
-            return False, f"❌ Ocorreu um erro no robô ao tentar gerar AT para `{codigo_rastreio}`."
+            return False, f"❌ Erro no robô Shopee AT: {e}"
         finally:
-            browser.close()
+            try:
+                browser.close()
+            except Exception:
+                pass
+
+    # 3. Monta a resposta final limpa para o WhatsApp
+    blocos = []
+    algum_sucesso = False
+    for it in itens_entrada:
+        if it["erro_leitura"]:
+            blocos.append(it["erro_leitura"])
+        else:
+            res = resultados.get(it["codigo"])
+            if res:
+                if res.get("ok"):
+                    algum_sucesso = True
+                blocos.append(res["linha"])
+
+    if len(blocos) == 1:
+        return algum_sucesso, blocos[0]
+
+    cabecalho = f"📦 *Verificação Shopee ({len(itens_entrada)} item(ns)):*\n"
+    corpo = "\n\n".join(f"*{i}.* {b}" for i, b in enumerate(blocos, 1))
+    return algum_sucesso, f"{cabecalho}\n{corpo}"
+
+
+def gerar_at_shopee(codigo_rastreio):
+    """Mantém compatibilidade com botTelegram.py para chamadas de código único."""
+    return processar_lote_shopee([codigo_rastreio])
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1:
-        caminho_img = sys.argv[1]
-        codigo = extrair_codigo_barras(caminho_img)
-        if not codigo:
-            print("ERRO: Não foi possível ler o código de barras (BR...S). Faça o tratamento manual.")
-        else:
-            sucesso, msg = gerar_at_shopee(codigo)
-            print(msg)
+        sucesso, msg = processar_lote_shopee(sys.argv[1:])
+        print(msg)
     else:
-        print("Forneça o caminho da imagem como argumento.")
+        print("Forneça um ou mais caminhos de imagem (ou códigos BR...) como argumento.")
