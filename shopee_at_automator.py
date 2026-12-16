@@ -33,8 +33,12 @@ STATUS_EXCECOES = [
 def _normalizar_codigo_br(texto):
     if not texto:
         return None
-    m = re.search(r"\bBR[A-Z0-9]{10,20}\b", str(texto).strip().upper())
-    return m.group(0) if m else None
+    t = str(texto).strip().upper()
+    m = re.search(r"BR\d{10,16}[A-Z0-9]{0,4}", t)
+    if m:
+        return m.group(0)
+    m2 = re.search(r"\bBR[A-Z0-9]{10,20}\b", t)
+    return m2.group(0) if m2 else None
 
 
 def extrair_codigo_barras(caminho_imagem):
@@ -46,16 +50,24 @@ def extrair_codigo_barras(caminho_imagem):
     try:
         imagem = cv2.imread(caminho_imagem)
         if imagem is None:
+            print(f"[BARCODE] Não foi possível abrir imagem: {caminho_imagem}", file=sys.stderr)
             return None
 
+        h0, w0 = imagem.shape[:2]
+        print(f"[BARCODE] Lendo {os.path.basename(caminho_imagem)} ({w0}x{h0}px)...", file=sys.stderr)
+        encontrados_debug = set()
+
         def tentar_zxing(img_var):
-            try:
-                for res in zxingcpp.read_barcodes(img_var):
-                    cod = _normalizar_codigo_br(res.text)
-                    if cod:
-                        return cod
-            except Exception:
-                pass
+            for binarizer in (zxingcpp.Binarizer.LocalAverage, zxingcpp.Binarizer.GlobalHistogram):
+                try:
+                    for res in zxingcpp.read_barcodes(img_var, try_rotate=True, try_downscale=True, try_invert=True, binarizer=binarizer):
+                        if res.text:
+                            encontrados_debug.add(res.text)
+                        cod = _normalizar_codigo_br(res.text)
+                        if cod:
+                            return cod
+                except Exception:
+                    pass
             return None
 
         def tentar_variantes(img_base):
@@ -70,27 +82,36 @@ def extrair_codigo_barras(caminho_imagem):
             if cod:
                 return cod
 
-            # 3. Contraste adaptativo (CLAHE) — ajuda muito em fotos escuras/com reflexo
+            # 3. Contraste adaptativo (CLAHE) + nitidez (unsharp mask)
             try:
                 clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
                 enhanced = clahe.apply(gray)
                 cod = tentar_zxing(enhanced)
                 if cod:
                     return cod
-            except Exception:
-                pass
-
-            # 4. Limiarização Otsu
-            try:
-                _, thresh = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
-                cod = tentar_zxing(thresh)
+                blur = cv2.GaussianBlur(enhanced, (0, 0), 2.0)
+                sharp = cv2.addWeighted(enhanced, 1.6, blur, -0.6, 0)
+                cod = tentar_zxing(sharp)
                 if cod:
                     return cod
             except Exception:
                 pass
 
-            # 5. Redimensionar (50% e 150%)
-            for scale in (0.5, 1.5):
+            # 4. Limiarização Otsu + Adaptativa
+            try:
+                _, thresh = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+                cod = tentar_zxing(thresh)
+                if cod:
+                    return cod
+                adap = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 31, 10)
+                cod = tentar_zxing(adap)
+                if cod:
+                    return cod
+            except Exception:
+                pass
+
+            # 5. Redimensionar (50%, 150%, 200%)
+            for scale in (0.5, 1.5, 2.0):
                 try:
                     w = max(1, int(gray.shape[1] * scale))
                     h = max(1, int(gray.shape[0] * scale))
@@ -108,6 +129,8 @@ def extrair_codigo_barras(caminho_imagem):
                     retval, decoded_info, _, _ = bd.detectAndDecode(cand_img)
                     if retval and decoded_info:
                         for info in decoded_info:
+                            if info:
+                                encontrados_debug.add(info)
                             cod = _normalizar_codigo_br(info)
                             if cod:
                                 return cod
@@ -116,7 +139,7 @@ def extrair_codigo_barras(caminho_imagem):
 
             return None
 
-        # Tenta na orientação original e depois rotacionada (fotos na horizontal/ponta-cabeça)
+        # Tenta na orientação original e rotacionada
         rotacoes = [
             imagem,
             cv2.rotate(imagem, cv2.ROTATE_90_CLOCKWISE),
@@ -126,8 +149,10 @@ def extrair_codigo_barras(caminho_imagem):
         for img_rot in rotacoes:
             cod = tentar_variantes(img_rot)
             if cod:
+                print(f"[BARCODE] Código lido: {cod}", file=sys.stderr)
                 return cod
 
+        print(f"[BARCODE] Falhou ({w0}x{h0}px). Textos encontrados sem BR: {list(encontrados_debug)[:5]}", file=sys.stderr)
         return None
     except Exception as e:
         print(f"Erro ao extrair código de barras: {e}", file=sys.stderr)
@@ -189,22 +214,47 @@ def _classificar_texto_status(texto_status):
     return None
 
 
+def _limpar_operador_spx(texto_operador):
+    """
+    Limpa strings do SPX como:
+      'operador: [543651]AFONSO SOARES DE CARVALHO' -> 'AFONSO SOARES DE CARVALHO'
+      'operador: system' -> ''
+    """
+    if not texto_operador:
+        return ""
+    t = re.sub(r"\s+", " ", str(texto_operador)).strip()
+    t = re.sub(r"^(?:operador|operator|motorista|driver|entregador)\s*[:\-]\s*", "", t, flags=re.IGNORECASE).strip()
+    # Remove prefixo de ID numérico entre colchetes, ex: [543651]AFONSO SOARES DE CARVALHO
+    t = re.sub(r"^\[\s*\d+\s*\]\s*", "", t).strip()
+    # Remove eventuais restos de telefone/contato após vírgula
+    t = re.split(r",\s*(?:contato|telefone|phone|tel)\b", t, maxsplit=1, flags=re.IGNORECASE)[0].strip(" -|:,;")
+    if not t or re.match(r"^(system|sistema|spx|hub|soc|xpt|none|null|n/a|-|--|0)$", t, re.IGNORECASE):
+        return ""
+    return t
+
+
 def _extrair_responsavel_do_bloco(texto_bloco):
     """Extrai nome do motorista/operador/app de um texto de evento ou detalhes do SPX."""
     if not texto_bloco:
         return ""
 
+    # 1. Formato padrão do SPX: "operador: [543651]AFONSO SOARES DE CARVALHO"
+    m_op = re.search(r"(?:operador|operator)\s*[:\-]\s*(?:\[\s*\d+\s*\]\s*)?([^\n|;]{3,80})", texto_bloco, re.IGNORECASE)
+    if m_op:
+        limpo = _limpar_operador_spx(m_op.group(1))
+        if limpo:
+            return limpo
+
+    # 2. Outros rótulos comuns (Motorista / Driver / Entregue por)
     padroes = [
-        r"(?:motorista|entregador|driver(?:\s*name)?|operador|operator|respons[áa]vel|entregue\s*por|delivered\s*by|baixado\s*por)\s*[:\-]?\s*([A-ZÀ-ÿa-z][A-ZÀ-ÿa-z0-9\s\.\-\(\)]{2,60})",
-        r"\[([^\]]{3,50})\]",
+        r"(?:motorista|entregador|driver(?:\s*name)?|respons[áa]vel|entregue\s*por|delivered\s*by|baixado\s*por)\s*[:\-]?\s*(?:\[\s*\d+\s*\]\s*)?([A-ZÀ-ÿa-z][A-ZÀ-ÿa-z0-9\s\.\-\(\)]{2,60})",
     ]
     for padrao in padroes:
         m = re.search(padrao, texto_bloco, re.IGNORECASE)
         if m:
-            candidato = re.sub(r"\s+", " ", m.group(1)).strip(" -|:,;")
-            # Evita capturar termos genéricos de sistema
-            if candidato and not re.match(r"^(spx|hub|soc|xpt|br\d+|at\d+|sim|não|nao|normal|none|null)$", candidato, re.IGNORECASE):
-                return candidato
+            limpo = _limpar_operador_spx(m.group(1))
+            if limpo and not re.match(r"^(br\d+|at\d+|sim|não|nao|normal)$", limpo, re.IGNORECASE):
+                return limpo
     return ""
 
 
@@ -241,37 +291,51 @@ def _extrair_info_pedido_spx(page, codigo_rastreio):
     dados_dom = page.evaluate(r'''() => {
         const clean = s => (s || '').replace(/\s+/g, ' ').trim();
 
-        // 1. Tenta ler status principal exibido no topo/cabeçalho do pedido
+        // 1. Status oficial no topo (ao lado de "Número de Rastreamento: BR...")
         const headerStatusSelectors = [
-            '.order-status', '.status-tag', '.ssc-tag',
+            '.order-status', '.status-tag', '.status-tag-icon',
             '[class*="order-status"]', '[class*="orderStatus"]', '[class*="status-text"]'
         ];
         const headerStatuses = [];
         for (const sel of headerStatusSelectors) {
             for (const el of document.querySelectorAll(sel)) {
+                // Ignora tags de dentro da timeline para focar no cabeçalho superior
+                if (el.closest('.timeline-wrapper, .order-tracking-box')) continue;
                 const t = clean(el.innerText);
                 if (t && t.length <= 80) headerStatuses.push(t);
             }
         }
-
-        // 2. Lê itens da caixa de rastreio (mais recente primeiro!)
-        const trackingBox = document.querySelector('.order-tracking-box');
-        const trackingLines = trackingBox
-            ? (trackingBox.innerText || '').split('\n').map(l => l.trim()).filter(Boolean)
-            : [];
-
-        // Tenta pegar especificamente o 1º item/nó da timeline
-        let primeiroEvento = '';
-        if (trackingBox) {
-            const firstItem = trackingBox.querySelector('.ssc-timeline-item, .el-timeline-item, li, [class*="timeline-item"], [class*="track-item"]');
-            if (firstItem) {
-                primeiroEvento = clean(firstItem.innerText);
-            } else {
-                primeiroEvento = trackingLines.slice(0, 6).join(' | ');
+        // Fallback: pega ssc-tag no topo (y < 260) fora da timeline
+        for (const el of document.querySelectorAll('.ssc-tag')) {
+            if (el.closest('.timeline-wrapper, .order-tracking-box')) continue;
+            const r = el.getBoundingClientRect();
+            const t = clean(el.innerText);
+            if (r.top > 0 && r.top < 260 && t && t.length <= 50 && !headerStatuses.includes(t)) {
+                headerStatuses.push(t);
             }
         }
 
-        // 3. Lê pares label -> valor nos formulários da página (Motorista, Operador, Status, AT, etc.)
+        // 2. Timeline do Histórico do rastreamento (no SPX: MAIS ANTIGO no topo -> MAIS RECENTE embaixo!)
+        const timelineItems = Array.from(document.querySelectorAll('.timeline-wrapper .timeline-item, .order-tracking-box .timeline-item, .timeline-item'));
+        const eventosTimeline = timelineItems.map(item => {
+            const tagEl = item.querySelector('.status-tag-icon, .ssc-tag');
+            const infoSpans = Array.from(item.querySelectorAll('span.info, .info')).map(s => clean(s.innerText)).filter(Boolean);
+            const operadorSpan = infoSpans.find(t => /^(operador|operator)\s*:/i.test(t)) || '';
+            const mensagemSpan = infoSpans.find(t => /^(mensagem|message)\s*:/i.test(t)) || '';
+            const dataEl = item.querySelector('.history-date');
+            return {
+                statusTag: tagEl ? clean(tagEl.innerText) : '',
+                operador: operadorSpan,
+                mensagem: mensagemSpan,
+                data: dataEl ? clean(dataEl.innerText) : '',
+                textoCompleto: clean(item.innerText)
+            };
+        }).filter(ev => ev.textoCompleto);
+
+        // O evento MAIS RECENTE no SPX é o ÚLTIMO .timeline-item!
+        const ultimoEvento = eventosTimeline.length ? eventosTimeline[eventosTimeline.length - 1] : null;
+
+        // 3. Lê pares label -> valor nos formulários da página
         const campos = {};
         const formItems = document.querySelectorAll('.ssc-form-item, .el-form-item, [class*="info-item"], [class*="detail-item"], tr');
         for (const item of formItems) {
@@ -292,23 +356,21 @@ def _extrair_info_pedido_spx(page, codigo_rastreio):
 
         return {
             headerStatuses,
-            trackingLines: trackingLines.slice(0, 25),
-            primeiroEvento,
+            ultimoEvento,
+            eventosRecentes: eventosTimeline.slice(-5).reverse(),
             campos,
             atAtual: atMatches.length ? atMatches[0] : '',
-            hasTrackingBox: Boolean(trackingBox),
-            bodySnippet: clean(bodyText).slice(0, 400)
+            hasTimeline: eventosTimeline.length > 0 || Boolean(document.querySelector('.order-tracking-box, .timeline-wrapper')),
         };
     }''')
 
     campos = dados_dom.get("campos") or {}
-    tracking_lines = dados_dom.get("trackingLines") or []
-    primeiro_evento = dados_dom.get("primeiroEvento") or ""
     header_statuses = dados_dom.get("headerStatuses") or []
+    ultimo_evento = dados_dom.get("ultimoEvento") or {}
+    eventos_recentes = dados_dom.get("eventosRecentes") or []
     at_atual = dados_dom.get("atAtual") or ""
 
-    # Se não encontrou o pedido no SPX
-    if not dados_dom.get("hasTrackingBox") and not campos and not header_statuses:
+    if not dados_dom.get("hasTimeline") and not campos and not header_statuses:
         return {
             "logado": True,
             "categoria": "nao_encontrado",
@@ -318,18 +380,26 @@ def _extrair_info_pedido_spx(page, codigo_rastreio):
             "detalhe_evento": "",
         }
 
-    # Extrai status mais recente: 1º evento da timeline -> campos de status -> tags do header
+    # Extrai status mais recente:
+    # 1º: Tag de status do ÚLTIMO item da timeline (ex: "Em entrega", "Entregue", "Hub_Received")
+    # 2º: Tag de status no cabeçalho ao lado do código BR
+    # 3º: Texto completo do último evento da timeline
     status_bruto = ""
     categoria = None
 
-    # A) Primeiro verifica no bloco do evento mais recente da timeline (evita pegar status antigo de baixo!)
-    if primeiro_evento:
-        cat = _classificar_texto_status(primeiro_evento)
+    for candidato in [
+        ultimo_evento.get("statusTag", ""),
+        *header_statuses,
+        ultimo_evento.get("textoCompleto", ""),
+    ]:
+        if not candidato:
+            continue
+        cat = _classificar_texto_status(candidato)
         if cat:
             categoria = cat
-            status_bruto = primeiro_evento[:120]
+            status_bruto = candidato[:120]
+            break
 
-    # B) Se não classificou no 1º bloco, olha os campos de Status no cabeçalho/detalhes
     if not categoria:
         for k, v in campos.items():
             if any(tok in k.lower() for tok in ["status", "estado"]):
@@ -341,25 +411,8 @@ def _extrair_info_pedido_spx(page, codigo_rastreio):
                 if not status_bruto:
                     status_bruto = v
 
-    # C) Tenta tags do cabeçalho
-    if not categoria:
-        for hs in header_statuses:
-            cat = _classificar_texto_status(hs)
-            if cat:
-                categoria = cat
-                status_bruto = hs
-                break
-
-    # D) Olha as 4 primeiras linhas da caixa de rastreio (mais recente no topo)
-    if not categoria:
-        for linha in tracking_lines[:6]:
-            cat = _classificar_texto_status(linha)
-            if cat:
-                categoria = cat
-                status_bruto = linha
-                break
-        if not status_bruto and tracking_lines:
-            status_bruto = tracking_lines[0]
+    if not status_bruto:
+        status_bruto = ultimo_evento.get("statusTag") or (header_statuses[0] if header_statuses else "Desconhecido")
 
     if not categoria:
         categoria = "outro"
@@ -367,53 +420,29 @@ def _extrair_info_pedido_spx(page, codigo_rastreio):
     # Extrai quem está com o pedido (Delivering) ou quem baixou (Delivered)
     responsavel = ""
     if categoria in ("delivering", "delivered"):
-        # 1. Tenta nos campos estruturados da página atual
-        chaves_prioritarias = (
-            ["motorista", "driver name", "driver", "entregador", "operador", "operator", "responsável", "responsavel", "baixado por"]
-            if categoria == "delivered"
-            else ["motorista", "driver name", "driver", "entregador", "responsável", "responsavel", "operador", "operator"]
-        )
-        for chave_alvo in chaves_prioritarias:
-            for k, v in campos.items():
-                if chave_alvo in k.lower() and v and v not in ("-", "--", "N/A", "0"):
-                    responsavel = v
-                    break
-            if responsavel:
+        # 1. Prioridade máxima: <span class="info">operador: [543651]AFONSO SOARES DE CARVALHO</span> do evento mais recente!
+        for ev in eventos_recentes:
+            op = _limpar_operador_spx(ev.get("operador", ""))
+            if op:
+                responsavel = op
+                break
+            op_msg = _extrair_responsavel_do_bloco(ev.get("mensagem", "") + " " + ev.get("textoCompleto", ""))
+            if op_msg:
+                responsavel = op_msg
                 break
 
-        # 2. Tenta extrair direto do texto do evento mais recente na caixa de rastreio
+        # 2. Fallback nos campos estruturados da página
         if not responsavel:
-            responsavel = _extrair_responsavel_do_bloco(primeiro_evento)
-        if not responsavel:
-            responsavel = _extrair_responsavel_do_bloco(" | ".join(tracking_lines[:8]))
-
-        # 3. Se ainda não achou, tenta abrir a aba "Informações de entrega" / "Delivery Info" ou "Informações da tarefa"
-        if not responsavel:
-            for nome_aba in ["Informações de entrega", "Delivery Info", "Entrega", "Informações do pedido", "Order Info"]:
-                try:
-                    aba = page.locator("div.ssc-tabs-tab", has_text=re.compile(nome_aba, re.IGNORECASE)).first
-                    if aba.count() > 0 and aba.is_visible(timeout=800):
-                        aba.click(force=True)
-                        page.wait_for_timeout(1200)
-                        achado = page.evaluate(r'''() => {
-                            const clean = s => (s || '').replace(/\s+/g, ' ').trim();
-                            for (const item of document.querySelectorAll('.ssc-form-item, .el-form-item, [class*="info-item"], tr')) {
-                                const lbl = item.querySelector('label, .label, [class*="label"], th');
-                                const val = item.querySelector('.ssc-form-item-content, .value, [class*="content"], [class*="value"], td:last-child');
-                                if (!lbl || !val) continue;
-                                const k = clean(lbl.innerText).toLowerCase();
-                                const v = clean(val.innerText);
-                                if ((k.includes('motorista') || k.includes('driver') || k.includes('entregador') || k.includes('operador')) && v && v !== '-' && v !== '0') {
-                                    return v;
-                                }
-                            }
-                            return '';
-                        }''')
-                        if achado:
-                            responsavel = achado
+            chaves_prioritarias = ["motorista", "driver name", "driver", "entregador", "operador", "operator", "responsável", "responsavel", "baixado por"]
+            for chave_alvo in chaves_prioritarias:
+                for k, v in campos.items():
+                    if chave_alvo in k.lower():
+                        limpo = _limpar_operador_spx(v)
+                        if limpo:
+                            responsavel = limpo
                             break
-                except Exception:
-                    continue
+                if responsavel:
+                    break
 
     return {
         "logado": True,
@@ -421,7 +450,7 @@ def _extrair_info_pedido_spx(page, codigo_rastreio):
         "status_bruto": status_bruto or "Desconhecido",
         "responsavel": responsavel,
         "at_atual": at_atual,
-        "detalhe_evento": primeiro_evento[:160],
+        "detalhe_evento": (ultimo_evento.get("textoCompleto") or "")[:160],
     }
 
 

@@ -64,7 +64,13 @@ function obterChatDestino(msg) {
 }
 
 function chatAutorizado(msg, chatId) {
-    const isGroup = Boolean(msg.isGroupMsg) || String(chatId || '').endsWith('@g.us');
+    const idStr = String(chatId || '');
+    // Ignora canais (newsletters) e status/broadcast
+    if (idStr.endsWith('@newsletter') || idStr.endsWith('@broadcast') || String(msg.from || '').endsWith('@newsletter')) {
+        return false;
+    }
+
+    const isGroup = Boolean(msg.isGroupMsg) || idStr.endsWith('@g.us');
 
     if (MODO_TESTE_PVD) {
         if (isGroup) return false;
@@ -142,21 +148,51 @@ async function executarLotePython({ client, chatId, replyToMsgId, mediaMsgs, ext
     const argumentos = [];
 
     try {
-        // 1. Baixa todas as imagens do álbum/lote
+        // 1. Baixa todas as imagens do álbum/lote em RESOLUÇÃO COMPLETA (decryptFile priorizado sobre thumbnail)
         for (let i = 0; i < mediaMsgs.length; i++) {
             const mediaMsg = mediaMsgs[i];
             try {
-                const messageId = mediaMsg.id || mediaMsg;
-                const b64 = await client.downloadMedia(messageId);
-                if (!b64) continue;
+                let bufferImg = null;
 
-                const base64Data = b64.replace(/^data:.*?base64,/, '');
+                // Tentativa 1: decryptFile (baixa e descriptografa a imagem em alta resolução do servidor do WhatsApp)
+                if (typeof client.decryptFile === 'function') {
+                    try {
+                        const dec = await client.decryptFile(mediaMsg);
+                        if (Buffer.isBuffer(dec) && dec.length > 0) {
+                            bufferImg = dec;
+                        }
+                    } catch (errDec) {
+                        console.warn(`⚠️ decryptFile falhou na mídia ${i + 1} (${errDec.message}), tentando downloadMedia...`);
+                    }
+                }
+
+                // Tentativa 2 (fallback): downloadMedia
+                if (!bufferImg || bufferImg.length < 5000) {
+                    const messageId = mediaMsg.id || mediaMsg;
+                    const b64 = await client.downloadMedia(messageId);
+                    if (b64) {
+                        const base64Data = String(b64).replace(/^data:.*?base64,/, '');
+                        const buf2 = Buffer.from(base64Data, 'base64');
+                        if (!bufferImg || buf2.length > bufferImg.length) {
+                            bufferImg = buf2;
+                        }
+                    }
+                }
+
+                if (!bufferImg || bufferImg.length === 0) continue;
+
                 const mimetype = mediaMsg.mimetype || 'image/jpeg';
                 const ext = (mimetype.split('/')[1] || 'jpg').split(';')[0] || 'jpg';
                 const filename = `temp_${Date.now()}_${i}.${ext}`;
                 const filepath = path.join(__dirname, filename);
 
-                fs.writeFileSync(filepath, base64Data, 'base64');
+                fs.writeFileSync(filepath, bufferImg);
+                // Salva cópia da última foto para diagnóstico caso precise inspecionar
+                try {
+                    fs.writeFileSync(path.join(__dirname, 'debug_ultima_foto.jpg'), bufferImg);
+                } catch (_) {}
+
+                console.log(`🖼️ Foto ${i + 1} baixada: ${(bufferImg.length / 1024).toFixed(1)} KB`);
                 arquivosTemp.push(filepath);
                 argumentos.push(filepath);
             } catch (errDl) {
@@ -193,6 +229,7 @@ async function executarLotePython({ client, chatId, replyToMsgId, mediaMsgs, ext
                     }
 
                     let output = (stdout || '').trim();
+                    console.log('[PYTHON RESPOSTA]', output || '(vazio)');
                     if (!output && error) {
                         output = '❌ Erro ao rodar script de AT: ' + error.message;
                     } else if (!output) {
@@ -264,14 +301,21 @@ function agendarAlbum(client, key, chatId, mediaMsg, replyToMsgId, extraCodes = 
 // ==============================================================
 wppconnect.create({
     session: 'whatsapp_bot',
+    headless: true,
+    logQR: true,
+    autoClose: 0,
     puppeteerOptions: {
         executablePath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
         headless: true,
-        args: ['--no-sandbox', '--disable-setuid-sandbox'],
+        args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-gpu', '--disable-dev-shm-usage'],
     },
     catchQR: (base64Qr, asciiQR) => {
         console.log(asciiQR);
-        console.log('Escaneie o QR Code acima com seu WhatsApp!');
+        console.log('📱 Escaneie o QR Code acima (ou abra whatsapp_bot/qrcode.png) com seu WhatsApp!');
+        try {
+            const b64 = String(base64Qr || '').replace(/^data:image\/png;base64,/, '');
+            if (b64) fs.writeFileSync(path.join(__dirname, 'qrcode.png'), b64, 'base64');
+        } catch (_) {}
     },
 }).then((client) => {
     start(client);
