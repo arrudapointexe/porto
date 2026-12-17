@@ -598,18 +598,27 @@ def baixar_inventario_imile(page, sigla):
 
     # Aguarda os dados da tabela carregarem (a paginação mostra "total 0 items" enquanto a API ainda responde)
     paginacao_txt = ""
+    total_esperado = -1
+    awbs_visiveis_tela = set()
     tem_itens = False
     search_clicado = False
     for segundo in range(25):
         try:
-            estado_tab = page.evaluate("""() => {
+            estado_tab = page.evaluate(r"""() => {
                 const pag = document.querySelector('[class*="pagination"]');
-                const pagTxt = pag ? (pag.innerText || '').replace(/\\s+/g, ' ').trim() : '';
-                const linhas = Array.from(document.querySelectorAll('tbody tr')).filter(tr => {
+                const pagTxt = pag ? (pag.innerText || '').replace(/\s+/g, ' ').trim() : '';
+                const trs = Array.from(document.querySelectorAll('tbody tr')).filter(tr => {
                     const t = (tr.innerText || '').trim();
                     return t.length > 15;
-                }).length;
-                return { pagTxt, linhas };
+                });
+                const awbs = [];
+                for (const tr of trs.slice(0, 10)) {
+                    const matches = (tr.innerText || '').match(/\b\d{12,16}\b/g);
+                    if (matches) {
+                        for (const m of matches) awbs.push(m);
+                    }
+                }
+                return { pagTxt, linhas: trs.length, awbs: Array.from(new Set(awbs)).slice(0, 15) };
             }""")
             paginacao_txt = estado_tab.get("pagTxt", "")
             linhas_visiveis = estado_tab.get("linhas", 0)
@@ -618,6 +627,8 @@ def baixar_inventario_imile(page, sigla):
 
             if total_num > 0 or linhas_visiveis > 0:
                 tem_itens = True
+                total_esperado = total_num
+                awbs_visiveis_tela = set(estado_tab.get("awbs", []))
                 break
 
             # Se após 8s ainda estiver zerado (comum logo após trocar de base), força um clique em Search
@@ -638,7 +649,56 @@ def baixar_inventario_imile(page, sigla):
         print(f"[{sigla}] WARN: Inventory Monitor permaneceu com 0 itens após 25s para '{sigla}' ({paginacao_txt}). Abortando export para não baixar arquivo antigo de outra base.")
         return None
 
-    print(f"[{sigla}] INFO: Solicitando a exportação do inventário completo...")
+    def _validar_inventario_baixado(caminho_arquivo):
+        """
+        Garante que o Excel baixado pertence de fato à base atual (JML/ITR/SNB),
+        comparando AWBs visíveis na tela, total de linhas esperado e cidade polo.
+        """
+        try:
+            df_inv = pd.read_excel(caminho_arquivo, dtype=str)
+            if df_inv is None or df_inv.empty:
+                return False, "arquivo vazio"
+
+            col_awb = buscar_coluna_por_tokens(df_inv.columns, ['waybill', 'tracking', 'awb', 'bill'])
+            if not col_awb:
+                return False, "sem coluna de Waybill"
+
+            # 1. Validação mais forte: AWBs que estão na tela do Inventory Monitor desta base DEVEM estar no Excel
+            if awbs_visiveis_tela:
+                awbs_excel = {str(a).strip() for a in df_inv[col_awb].dropna().tolist() if str(a).strip()}
+                overlap = len(awbs_visiveis_tela & awbs_excel)
+                if overlap == 0:
+                    return False, f"0/{len(awbs_visiveis_tela)} AWBs da tela de {sigla} encontrados no Excel (arquivo de outra base!)"
+
+            # 2. Validação secundária: se sabemos o total da paginação, rejeita divergência gritante (>25% e >150 linhas)
+            if total_esperado > 0:
+                diff = abs(len(df_inv) - total_esperado)
+                tolerancia = max(150, int(total_esperado * 0.25))
+                if diff > tolerancia:
+                    return False, f"total de linhas ({len(df_inv)}) diverge do esperado na tela ({total_esperado}) — provável arquivo de outra base"
+
+            # 3. Validação por cidade polo da base
+            col_city = buscar_coluna_por_tokens(df_inv.columns, ['destination city', 'city'])
+            if col_city:
+                cidades_base_map = {
+                    'JML': [normalizar_cidade(c) for c in [*JML_LOC_CITIES, *JML_INT_CITIES]],
+                    'ITR': [normalizar_cidade(c) for c in [*ITR_LOC_CITIES, *ITR_INT_CITIES]],
+                    'SNB': [normalizar_cidade(c) for c in [*SNB_LOC_CITIES, *SNB_INT_CITIES]],
+                }
+                esperadas = cidades_base_map.get(str(sigla).upper(), [])
+                if esperadas:
+                    amostra_cidades = [normalizar_cidade(c) for c in df_inv[col_city].dropna().head(200).tolist()]
+                    if amostra_cidades:
+                        acertos = sum(1 for c in amostra_cidades if any(c == e or c.startswith(e) for e in esperadas))
+                        if acertos == 0:
+                            top_c = df_inv[col_city].value_counts().head(2).to_dict()
+                            return False, f"cidades do Excel ({top_c}) não pertencem à base {sigla}"
+
+            return True, f"OK ({len(df_inv)} linhas)"
+        except Exception as e_val:
+            return False, f"erro ao validar Excel: {e_val}"
+
+    print(f"[{sigla}] INFO: Solicitando a exportação do inventário completo (esperado na tela: {total_esperado if total_esperado > 0 else '?'} itens)...")
     page.locator('.ImileActionButton-root:has-text("Export")').first.click(force=True)
     page.wait_for_timeout(1000)
     page.locator('li.ImileMenuItem-root:has-text("Export All")').first.click(force=True)
@@ -650,47 +710,84 @@ def baixar_inventario_imile(page, sigla):
     print(f"[{sigla}] INFO: Aguardando a iMile gerar o arquivo (isso pode demorar)...")
     page.wait_for_timeout(15000) # Espera estendida para a geração
 
-    print(f"[{sigla}] INFO: Abrindo a central de downloads para baixar o arquivo...")
-    # O ícone de download na barra de navegação superior
-    page.locator('span.Imile-ButtonIcon-root svg path[d*="M8 0C3.57"]').locator('..').first.click(force=True)
-
-    # Espera o último botão de download aparecer na lista (compatível com layout antigo e novo drawer da iMile)
-    btn_baixar = page.locator('button:has-text("download"), button:has-text("Baixar")').last
-    try:
-        btn_baixar.wait_for(state="visible", timeout=25000)
-    except Exception:
-        print(f"[{sigla}] WARN: Botão texto 'download' não visível no drawer. Tentando ícone circular de download do primeiro item concluído...")
-        seletores_icone_drawer = [
-            '.ant-drawer-body svg',
-            '[class*="drawer"] [class*="download"]',
-            '[class*="export"] svg',
-        ]
-        btn_baixar = None
-        for sel in seletores_icone_drawer:
-            loc = page.locator(sel)
-            if loc.count() >= 2:
-                btn_baixar = loc.nth(1)
-                break
-        if btn_baixar is None:
-            raise TimeoutError(f"[{sigla}] Botão de download não encontrado na central de downloads.")
-
-    # Inicia o download
-    print(f"[{sigla}] INFO: Baixando o arquivo de inventário...")
-    with page.expect_download(timeout=120000) as download_info:
-        btn_baixar.click(force=True)
-
-    download = download_info.value
-    # Salva com um nome temporário para não confundir com arquivos finais
     caminho_temporario = f"temp_inventario_{sigla}.xlsx"
-    download.save_as(caminho_temporario)
+    for tentativa_inv in range(6):
+        try:
+            botoes_dl = page.locator('button:has-text("download"), button:has-text("Baixar")')
+            ja_aberto = False
+            try:
+                ja_aberto = botoes_dl.count() > 0 and botoes_dl.first.is_visible(timeout=800)
+            except Exception:
+                ja_aberto = False
+
+            if not ja_aberto:
+                print(f"[{sigla}] INFO: Abrindo a central de downloads (tentativa {tentativa_inv + 1}/6)...")
+                icone_dl = page.locator('span.Imile-ButtonIcon-root svg path[d*="M8 0C3.57"]').locator('..').first
+                if icone_dl.count() > 0 and icone_dl.is_visible(timeout=3000):
+                    icone_dl.click(force=True)
+                    page.wait_for_timeout(1800)
+            else:
+                print(f"[{sigla}] INFO: Central de downloads já aberta (tentativa {tentativa_inv + 1}/6)...")
+
+            try:
+                botoes_dl.first.wait_for(state="visible", timeout=20000)
+                qtd_botoes = botoes_dl.count()
+                # Alterna entre .first e .last quando houver múltiplos botões (a iMile pode colocar o mais novo no topo OU no fim)
+                if tentativa_inv % 2 == 1 and qtd_botoes >= 2:
+                    btn_baixar = botoes_dl.first
+                else:
+                    btn_baixar = botoes_dl.last
+            except Exception:
+                print(f"[{sigla}] WARN: Botão texto 'download' não visível no drawer. Tentando ícone circular...")
+                seletores_icone_drawer = [
+                    '.ant-drawer-body svg',
+                    '[class*="drawer"] [class*="download"]',
+                    '[class*="export"] svg',
+                ]
+                btn_baixar = None
+                for sel in seletores_icone_drawer:
+                    loc = page.locator(sel)
+                    if loc.count() >= 2:
+                        btn_baixar = loc.nth(1)
+                        break
+                if btn_baixar is None:
+                    raise TimeoutError(f"[{sigla}] Botão de download não encontrado na central de downloads.")
+
+            print(f"[{sigla}] INFO: Baixando o arquivo de inventário (tentativa {tentativa_inv + 1}/6)...")
+            with page.expect_download(timeout=120000) as download_info:
+                btn_baixar.click(force=True)
+
+            download = download_info.value
+            download.save_as(caminho_temporario)
+
+            valido, motivo = _validar_inventario_baixado(caminho_temporario)
+            if valido:
+                try:
+                    page.keyboard.press("Escape")
+                    page.wait_for_timeout(500)
+                except Exception:
+                    pass
+                print(f"[{sigla}] SUCCESS: Inventário validado [{motivo}] salvo como '{caminho_temporario}'")
+                return caminho_temporario
+
+            print(f"[{sigla}] WARN: Inventário baixado descartado ({motivo}). Aguardando nova exportação finalizar...")
+            try:
+                if os.path.exists(caminho_temporario):
+                    os.remove(caminho_temporario)
+            except Exception:
+                pass
+            page.wait_for_timeout(3000 if (tentativa_inv == 0 and botoes_dl.count() >= 2) else 8000)
+
+        except Exception as e_inv:
+            print(f"[{sigla}] WARN: Tentativa {tentativa_inv + 1}/6 de baixar inventário falhou: {e_inv}")
+            page.wait_for_timeout(6000)
+
     try:
         page.keyboard.press("Escape")
-        page.wait_for_timeout(500)
     except Exception:
         pass
-
-    print(f"[{sigla}] SUCCESS: Inventário baixado e salvo como '{caminho_temporario}'")
-    return caminho_temporario
+    print(f"[{sigla}] ERROR: Não foi possível baixar o inventário válido de '{sigla}' após 6 tentativas.")
+    return None
 
 # ==========================================
 # FUNÇÃO PARA PREPARAR O DATAFRAME DE UMA BASE

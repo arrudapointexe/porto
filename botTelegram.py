@@ -805,8 +805,12 @@ def rotina_automatica_atualizar_latencia_20m():
 
     def _run():
         try:
-            from atualizar_latencia_imile import main as atualizar_latencia
-            atualizar_latencia()
+            import importlib
+            import imile_utils
+            import atualizar_latencia_imile
+            importlib.reload(imile_utils)
+            importlib.reload(atualizar_latencia_imile)
+            atualizar_latencia_imile.main()
         except Exception as e:
             bot.send_message(CHAT_ID_ALVO, f"❌ Erro na atualização de latência (15m): {e}")
         finally:
