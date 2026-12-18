@@ -471,9 +471,34 @@ async function resolverCandidatosDestino(client, destinoPrincipal) {
     const ehProprioNumero = ehNumeroTeste(destinoPrincipal);
     const variantes = gerarVariantesTelefoneBR(destinoPrincipal);
 
-    // 1. Se for o próprio número de teste/PVD, checa também WID/LID do próprio aparelho logado
+    // 1. Se for o próprio número de teste/PVD, lê direto o LID oficial do WhatsApp Web (WPP.conn.getMyUserLid)
     if (ehProprioNumero) {
         if (ultimoChatPvdConhecido) add(ultimoChatPvdConhecido);
+        if (client.page && typeof client.page.evaluate === 'function') {
+            try {
+                const meuInfo = await client.page.evaluate(() => {
+                    const out = [];
+                    const pushWid = (w) => {
+                        if (!w) return;
+                        const s = typeof w === 'string' ? w : (w._serialized || (w.user && w.server ? `${w.user}@${w.server}` : ''));
+                        if (s) out.push(String(s).trim());
+                    };
+                    try { if (window.WPP?.conn?.getMyUserLid) pushWid(window.WPP.conn.getMyUserLid()); } catch (_) {}
+                    try { if (window.WPP?.conn?.getMyUserId) pushWid(window.WPP.conn.getMyUserId()); } catch (_) {}
+                    try { if (window.WPP?.conn?.getMyUserWid) pushWid(window.WPP.conn.getMyUserWid()); } catch (_) {}
+                    try {
+                        const up = window.WPP?.whatsapp?.UserPrefs;
+                        if (up?.getMaybeMeLidUser) pushWid(up.getMaybeMeLidUser());
+                        if (up?.getMaybeMePnUser) pushWid(up.getMaybeMePnUser());
+                    } catch (_) {}
+                    return [...new Set(out)];
+                });
+                for (const idMeu of (meuInfo || [])) {
+                    if (idMeu.endsWith('@lid')) add(idMeu);
+                    else variantes.push(idMeu);
+                }
+            } catch (_) {}
+        }
         try {
             if (typeof client.getHostDevice === 'function') {
                 const host = await client.getHostDevice();
@@ -513,6 +538,44 @@ async function resolverCandidatosDestino(client, destinoPrincipal) {
             add(v);
             continue;
         }
+        if (client.page && typeof client.page.evaluate === 'function') {
+            try {
+                const lidsEncontrados = await client.page.evaluate(async (alvo) => {
+                    const out = [];
+                    const pushWid = (w) => {
+                        if (!w) return;
+                        const s = typeof w === 'string' ? w : (w._serialized || (w.user && w.server ? `${w.user}@${w.server}` : ''));
+                        if (s) out.push(String(s).trim());
+                    };
+                    try {
+                        if (window.WPP?.contact?.getPnLidEntry) {
+                            const entry = await window.WPP.contact.getPnLidEntry(alvo);
+                            if (entry) {
+                                pushWid(entry.lid);
+                                pushWid(entry.phoneNumber);
+                            }
+                        }
+                    } catch (_) {}
+                    try {
+                        if (window.WPP?.contact?.queryWidExists) {
+                            const q = await window.WPP.contact.queryWidExists(alvo);
+                            if (q) {
+                                pushWid(q.lid);
+                                pushWid(q.wid);
+                                if (q.wid && window.WPP?.contact?.getPnLidEntry) {
+                                    try {
+                                        const e2 = await window.WPP.contact.getPnLidEntry(q.wid);
+                                        if (e2) pushWid(e2.lid);
+                                    } catch (_) {}
+                                }
+                            }
+                        }
+                    } catch (_) {}
+                    return [...new Set(out)];
+                }, v);
+                for (const idRes of (lidsEncontrados || [])) add(idRes);
+            } catch (_) {}
+        }
         if (typeof client.getPnLidEntry === 'function') {
             try {
                 const entry = await client.getPnLidEntry(v);
@@ -546,7 +609,7 @@ async function resolverCandidatosDestino(client, destinoPrincipal) {
             const chats = await client.listChats({ onlyUsers: true });
             for (const c of (chats || [])) {
                 const cid = extrairIdSerializado(c && c.id);
-                if (cid && (ehNumeroTeste(cid) || (c.contact && c.contact.isMe))) {
+                if (cid && (ehNumeroTeste(cid) || (c.contact && c.contact.isMe) || c.isMe)) {
                     add(cid);
                 }
             }
@@ -559,6 +622,7 @@ async function resolverCandidatosDestino(client, destinoPrincipal) {
         return score(a) - score(b);
     });
 
+    console.log(`🔎 [WhatsApp] Candidatos resolvidos para ${destinoPrincipal}:`, candidatos);
     return candidatos;
 }
 
