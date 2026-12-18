@@ -340,20 +340,50 @@ def _extrair_info_pedido_spx(page, codigo_rastreio):
         f"https://spx.shopee.com.br/#/orderDetail/{codigo_rastreio}/sender_info"
         f"?originUrl=%2ForderTracking&module=am_hubDeliveryManagement&stationType=AM_HUB"
     )
-    page.goto(url, wait_until="domcontentloaded")
-    page.wait_for_timeout(2000)
-
-    # Checa se a sessão SPX expirou
-    if _sessao_spx_deslogada(page):
-        print(f"[SPX] {codigo_rastreio}: sessão deslogada detectada (url={page.url})", file=sys.stderr)
-        return {"logado": False, "categoria": "nao_logado", "status_bruto": "", "responsavel": "", "at_atual": "", "detalhe_evento": ""}
-
-    # Aguarda os itens reais da timeline (.timeline-item) carregarem da API do SPX
     try:
-        page.locator(".timeline-item").first.wait_for(state="visible", timeout=25000)
+        page.set_default_navigation_timeout(45000)
     except Exception:
         pass
-    page.wait_for_timeout(1500)
+
+    timeline_carregou = False
+    for tentativa in range(1, 3):
+        try:
+            if tentativa == 1:
+                page.goto(url, wait_until="domcontentloaded")
+            else:
+                if codigo_rastreio.lower() in (page.url or "").lower():
+                    page.reload(wait_until="domcontentloaded")
+                else:
+                    page.goto(url, wait_until="domcontentloaded")
+        except Exception as e_nav:
+            print(f"[SPX] {codigo_rastreio}: aviso na navegação (tentativa {tentativa}): {e_nav}", file=sys.stderr)
+
+        page.wait_for_timeout(2000)
+
+        # Checa se a sessão SPX expirou
+        if _sessao_spx_deslogada(page):
+            print(f"[SPX] {codigo_rastreio}: sessão deslogada detectada (url={page.url})", file=sys.stderr)
+            return {"logado": False, "categoria": "nao_logado", "status_bruto": "", "responsavel": "", "at_atual": "", "detalhe_evento": ""}
+
+        # Aguarda os itens reais da timeline (.timeline-item) carregarem da API do SPX
+        try:
+            page.locator(".timeline-item").first.wait_for(state="visible", timeout=22000 if tentativa == 1 else 28000)
+            timeline_carregou = True
+            break
+        except Exception:
+            if _sessao_spx_deslogada(page):
+                print(f"[SPX] {codigo_rastreio}: redirecionado para login (url={page.url})", file=sys.stderr)
+                return {"logado": False, "categoria": "nao_logado", "status_bruto": "", "responsavel": "", "at_atual": "", "detalhe_evento": ""}
+            try:
+                snip = re.sub(r"\s+", " ", (page.locator("body").inner_text(timeout=2000) or "")).strip()[:180]
+            except Exception:
+                snip = ""
+            print(
+                f"[SPX] {codigo_rastreio}: tentativa {tentativa}/2 sem .timeline-item (url={page.url} | body='{snip}')",
+                file=sys.stderr,
+            )
+
+    page.wait_for_timeout(1500 if timeline_carregou else 1000)
 
     # Re-checa após carregamento (alguns redirecionamentos de SSO acontecem via JS após 2-3s)
     if _sessao_spx_deslogada(page):
