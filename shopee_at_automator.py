@@ -266,14 +266,22 @@ def _extrair_responsavel_do_bloco(texto_bloco):
     return ""
 
 
+BADGES_NAO_STATUS = {
+    "-", "--", "—", "n/a", "none", "null", "nan", "desconhecido", "unknown",
+    "live", "uat", "test", "staging", "beta", "dev",
+    "entrega", "delivery", "coleta", "pickup", "normal", "express", "spx",
+    "português", "portugues", "english",
+}
+
+
 def _eh_status_valido(texto):
-    """Retorna False para valores vazios, mascarados (**** / ******) ou placeholders inválidos."""
+    """Retorna False para valores vazios, mascarados (**** / ******) ou badges de interface (ex: LIVE, Entrega)."""
     t = re.sub(r"\s+", " ", str(texto or "").strip())
     if not t:
         return False
     if "*" in t:
         return False
-    if t.lower() in {"-", "--", "—", "n/a", "none", "null", "nan", "desconhecido", "unknown"}:
+    if t.lower() in BADGES_NAO_STATUS:
         return False
     if not re.search(r"[A-Za-zÀ-ÿ]", t):
         return False
@@ -328,11 +336,12 @@ def _extrair_info_pedido_spx(page, codigo_rastreio):
         print(f"[SPX] {codigo_rastreio}: sessão deslogada detectada (url={page.url})", file=sys.stderr)
         return {"logado": False, "categoria": "nao_logado", "status_bruto": "", "responsavel": "", "at_atual": "", "detalhe_evento": ""}
 
+    # Aguarda os itens reais da timeline (.timeline-item) carregarem da API do SPX
     try:
-        page.locator(".timeline-wrapper, .timeline-item, .order-tracking-box").first.wait_for(state="visible", timeout=15000)
+        page.locator(".timeline-item").first.wait_for(state="visible", timeout=25000)
     except Exception:
         pass
-    page.wait_for_timeout(2000)
+    page.wait_for_timeout(1500)
 
     # Re-checa após carregamento (alguns redirecionamentos de SSO acontecem via JS após 2-3s)
     if _sessao_spx_deslogada(page):
@@ -356,12 +365,12 @@ def _extrair_info_pedido_spx(page, codigo_rastreio):
                 if (t && t.length <= 80) headerStatuses.push(t);
             }
         }
-        // Fallback: pega ssc-tag no topo (y < 260) fora da timeline
+        // Fallback: pega ssc-tag no topo da área de conteúdo (ignora sidebar/logo como o badge "LIVE" em x < 220)
         for (const el of document.querySelectorAll('.ssc-tag')) {
-            if (el.closest('.timeline-wrapper, .order-tracking-box')) continue;
+            if (el.closest('.timeline-wrapper, .order-tracking-box, aside, nav, [class*="sidebar"], [class*="sider"], [class*="logo"]')) continue;
             const r = el.getBoundingClientRect();
             const t = clean(el.innerText);
-            if (r.top > 0 && r.top < 260 && t && t.length <= 50 && !headerStatuses.includes(t)) {
+            if (r.top > 0 && r.top < 260 && r.left >= 220 && t && t.length <= 50 && !headerStatuses.includes(t)) {
                 headerStatuses.push(t);
             }
         }
@@ -411,7 +420,7 @@ def _extrair_info_pedido_spx(page, codigo_rastreio):
             eventosRecentes: eventosTimeline.slice(-10).reverse(),
             campos,
             atAtual: atMatches.length ? atMatches[0] : '',
-            hasTimeline: eventosTimeline.length > 0 || Boolean(document.querySelector('.order-tracking-box, .timeline-wrapper')),
+            hasTimeline: eventosTimeline.length > 0,
         };
     }''')
 
