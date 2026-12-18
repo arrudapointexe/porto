@@ -4,7 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const express = require('express');
 const app = express();
-app.use(express.json());
+app.use(express.json({ limit: '25mb' }));
 
 // ==============================================================
 // CONFIGURAÇÕES DO ROBÔ DE AT NO WHATSAPP
@@ -31,7 +31,7 @@ const JANELA_FOTOS_RECENTES_MS = 120000;
 const REGEX_GATILHO_AT = /(?:^|[\s\n])(#?at|teste_at)(?:$|[\s\n.,!?:;-])/i;
 
 // Prefixo das próprias respostas do bot (evita loop infinito ao testar no próprio privado)
-const REGEX_RESPOSTA_BOT = /^(AT20\d{6}[A-Z0-9]{2,16}$|📦 \*Verificação Shopee|✅ `BR|🚚 `BR|↩️ `BR|⚠️ `BR|⛔ `BR|❌ \*Foto|❌ Erro no robô|🔒 \*Sessão da Shopee)/;
+const REGEX_RESPOSTA_BOT = /^(AT20\d{6}[A-Z0-9]{2,16}$|📦 \*Verificação Shopee|✅ `BR|🚚 `BR|↩️ `BR|⚠️ `BR|⛔ `BR|❌ \*Foto|❌ Erro no robô|🔒 \*Sessão da Shopee|🚨 \*Acareação|✍️ Assinatura —|📸 Foto da Baixa —|📸 Comprovante —)/;
 
 const PYTHON_PATH = 'C:\\bots\\venv\\Scripts\\python.exe';
 const SCRIPT_PATH = 'C:\\bots\\shopee_at_automator.py';
@@ -396,12 +396,58 @@ function start(client) {
     });
 }
 
+function registrarMensagemEnviada(sent) {
+    if (!sent || !sent.id) return;
+    const idStr = typeof sent.id === 'string' ? sent.id : (sent.id._serialized || '');
+    if (idStr) sentByBotIds.add(idStr);
+}
+
+async function resolverChatDestino(client, chatIdSolicitado) {
+    if (chatIdSolicitado && String(chatIdSolicitado).trim()) {
+        const limpo = String(chatIdSolicitado).trim();
+        return limpo.includes('@') ? limpo : `${extrairDigitos(limpo)}@c.us`;
+    }
+    const envDestino = String(process.env.WHATSAPP_DESTINO_ACAREACAO || '').trim();
+    if (envDestino) {
+        return envDestino.includes('@') ? envDestino : `${extrairDigitos(envDestino)}@c.us`;
+    }
+    try {
+        if (typeof client.getWid === 'function') {
+            const wid = await client.getWid();
+            if (wid) return wid;
+        }
+    } catch (_) {}
+    return `${NUMEROS_TESTE_PVD[0]}@c.us`;
+}
+
+async function enviarComFallbackDestino(client, destinoPrincipal, fnEnvio) {
+    try {
+        return { destino: destinoPrincipal, sent: await fnEnvio(destinoPrincipal) };
+    } catch (errPrimeiro) {
+        try {
+            if (typeof client.getWid === 'function') {
+                const wid = await client.getWid();
+                if (wid && wid !== destinoPrincipal) {
+                    return { destino: wid, sent: await fnEnvio(wid) };
+                }
+            }
+        } catch (_) {}
+        throw errPrimeiro;
+    }
+}
+
 function startExpress(client) {
+    app.get('/health', (_req, res) => {
+        res.json({ ok: true });
+    });
+
     app.post('/send_message', async (req, res) => {
         try {
             const { chatId, message } = req.body;
-            if (!chatId || !message) return res.status(400).json({ error: 'chatId e message sao obrigatorios' });
-            await client.sendText(chatId, message);
+            if (!message) return res.status(400).json({ error: 'message e obrigatorio' });
+            const destino = await resolverChatDestino(client, chatId);
+            const { sent } = await enviarComFallbackDestino(client, destino, (dest) => client.sendText(dest, message));
+            registrarMensagemEnviada(sent);
             res.json({ success: true });
         } catch (error) {
             res.status(500).json({ success: false, error: error.message });
@@ -411,10 +457,63 @@ function startExpress(client) {
     app.post('/send_image', async (req, res) => {
         try {
             const { chatId, imagePath, caption } = req.body;
-            if (!chatId || !imagePath) return res.status(400).json({ error: 'chatId e imagePath sao obrigatorios' });
-            await client.sendImage(chatId, imagePath, 'image.png', caption || '');
+            if (!imagePath) return res.status(400).json({ error: 'imagePath e obrigatorio' });
+            const destino = await resolverChatDestino(client, chatId);
+            const nomeArq = path.basename(imagePath) || 'image.png';
+            const { sent } = await enviarComFallbackDestino(
+                client,
+                destino,
+                (dest) => client.sendImage(dest, imagePath, nomeArq, caption || '')
+            );
+            registrarMensagemEnviada(sent);
             res.json({ success: true });
         } catch (error) {
+            res.status(500).json({ success: false, error: error.message });
+        }
+    });
+
+    app.post('/send_acareacao', async (req, res) => {
+        try {
+            const { chatId, message, images } = req.body || {};
+            const listaImgs = Array.isArray(images) ? images : [];
+            if (!message && listaImgs.length === 0) {
+                return res.status(400).json({ success: false, error: 'message ou images sao obrigatorios' });
+            }
+
+            let destino = await resolverChatDestino(client, chatId);
+            let fotosEnviadas = 0;
+
+            for (const item of listaImgs) {
+                const imgPath = typeof item === 'string' ? item : (item && item.path);
+                const imgCaption = (typeof item === 'object' && item && item.caption) ? String(item.caption) : '';
+                if (!imgPath || !fs.existsSync(imgPath)) continue;
+
+                const nomeArq = path.basename(imgPath) || 'comprovante.png';
+                const resultado = await enviarComFallbackDestino(
+                    client,
+                    destino,
+                    (dest) => client.sendImage(dest, imgPath, nomeArq, imgCaption)
+                );
+                destino = resultado.destino;
+                registrarMensagemEnviada(resultado.sent);
+                fotosEnviadas += 1;
+                await new Promise((r) => setTimeout(r, 600));
+            }
+
+            if (message) {
+                const resultadoTxt = await enviarComFallbackDestino(
+                    client,
+                    destino,
+                    (dest) => client.sendText(dest, String(message))
+                );
+                destino = resultadoTxt.destino;
+                registrarMensagemEnviada(resultadoTxt.sent);
+            }
+
+            console.log(`📤 [Acareação -> WhatsApp] Enviado para ${destino} (${fotosEnviadas} foto(s) + texto)`);
+            res.json({ success: true, destino, fotos_enviadas: fotosEnviadas });
+        } catch (error) {
+            console.error('❌ Erro em /send_acareacao:', error);
             res.status(500).json({ success: false, error: error.message });
         }
     });

@@ -1,6 +1,7 @@
 import os
 import sys
 import io
+import json
 import html
 import time
 import urllib.parse
@@ -29,6 +30,7 @@ from google_utils import get_gspread_client
 load_dotenv()
 
 NOME_PLANILHA = os.getenv("NOME_PLANILHA", "acareaBase")
+PASTA_PROVAS_ACAREACAO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "acareacao_provas")
 
 SUBTIPOS_IGNORADOS = {
     "tt bra prioridades",
@@ -143,7 +145,7 @@ def formatar_prazo_acareacao(prazo_planilha):
         return datetime.now().strftime("%d/%m/%Y") + " 14:00"
 
 
-def gerar_url_whatsapp_acareacao(row, sigla_base):
+def gerar_texto_whatsapp_acareacao(row, sigla_base, lim_prod=None, lim_end=None):
     awb = str(row.get('AWB', '')).strip()
     num_ref = str(row.get('Número de Referência', '')).strip()
     ref_texto = num_ref if (num_ref and num_ref.lower() not in ['nan', 'none', 'n/a', '-']) else "N/A"
@@ -154,10 +156,9 @@ def gerar_url_whatsapp_acareacao(row, sigla_base):
     endereco_bruto = str(row.get('Endereco', 'N/A')).strip()
     url_site = os.getenv("URL_SITE", "https://imileacarea.streamlit.app")
 
-    def _montar_url(lim_prod, lim_end):
-        prod = (produto_bruto[:lim_prod] + "...") if len(produto_bruto) > lim_prod else produto_bruto
-        end = (endereco_bruto[:lim_end] + "...") if len(endereco_bruto) > lim_end else endereco_bruto
-        texto_gerado = f"""🚨 *Acareação iMile Pendente* 🚨
+    prod = (produto_bruto[:lim_prod] + "...") if (lim_prod and len(produto_bruto) > lim_prod) else produto_bruto
+    end = (endereco_bruto[:lim_end] + "...") if (lim_end and len(endereco_bruto) > lim_end) else endereco_bruto
+    return f"""🚨 *Acareação iMile Pendente* 🚨
 
 📦 *Código:* {awb}
 📄 *Nº de Referência:* {ref_texto}
@@ -177,6 +178,11 @@ Acesse o portal do motorista pelo link abaixo e envie o seu comprovante (print o
 2️⃣ *Protocolo Escrito:* Preencha todos os dados corretamente (pegue impresso na base). O cabeçalho NÃO pode ser preenchido pelo cliente. É obrigatória uma foto da folha do protocolo e outra da folha com a fachada atrás.
 
 ⚠️ *ATENÇÃO:* Caso não seja respondido no prazo e da forma correta, o pacote será dado como extraviado em seu nome + MULTA de R$100,00 por baixa indevida. O valor será descontado!"""
+
+
+def gerar_url_whatsapp_acareacao(row, sigla_base):
+    def _montar_url(lim_prod, lim_end):
+        texto_gerado = gerar_texto_whatsapp_acareacao(row, sigla_base, lim_prod=lim_prod, lim_end=lim_end)
         return f"https://wa.me/?text={urllib.parse.quote(texto_gerado, safe='*:/(),.-_~')}"
 
     lim_prod, lim_end = 100, 140
@@ -186,6 +192,79 @@ Acesse o portal do motorista pelo link abaixo e envie o seu comprovante (print o
         lim_end = max(30, lim_end - 20)
         url = _montar_url(lim_prod, lim_end)
     return url
+
+
+def _limpar_provas_antigas(dias=14):
+    try:
+        if not os.path.isdir(PASTA_PROVAS_ACAREACAO):
+            return
+        limite = time.time() - (dias * 86400)
+        for nome in os.listdir(PASTA_PROVAS_ACAREACAO):
+            caminho = os.path.join(PASTA_PROVAS_ACAREACAO, nome)
+            try:
+                if os.path.isfile(caminho) and os.path.getmtime(caminho) < limite:
+                    os.remove(caminho)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def salvar_pacote_whatsapp_acareacao(row, sigla_base, fotos=None):
+    """Salva em disco as fotos da baixa + texto padrão para o botão do Telegram disparar no WhatsApp."""
+    awb = normalizar_codigo(row.get('AWB', ''))
+    if not awb:
+        return None
+    os.makedirs(PASTA_PROVAS_ACAREACAO, exist_ok=True)
+    _limpar_provas_antigas()
+
+    mot_completo = str(row.get('Motorista', 'MOTORISTA')).strip()
+    nome_limpo = re.sub(r'\(.*?\)', '', mot_completo).split('-')[0].strip()
+    primeiro_nome = (nome_limpo.split(' ')[0].strip().upper() if nome_limpo else "") or "MOTORISTA"
+    if primeiro_nome == "-":
+        primeiro_nome = "MOTORISTA"
+
+    fotos_salvas = []
+    for idx, foto in enumerate(fotos or [], start=1):
+        img_bytes = foto.get("bytes")
+        if not img_bytes:
+            continue
+        tipo = foto.get("tipo", "Comprovante")
+        filename = os.path.basename(foto.get("filename") or f"{awb}_prova_{idx}.png")
+        filename_seguro = re.sub(r'[^A-Za-z0-9._-]', '_', filename)
+        caminho_img = os.path.join(PASTA_PROVAS_ACAREACAO, filename_seguro)
+        with open(caminho_img, "wb") as f_img:
+            f_img.write(img_bytes)
+        emoji = "✍️" if tipo == "Assinatura" else "📸"
+        fotos_salvas.append({
+            "tipo": tipo,
+            "path": caminho_img,
+            "caption": f"{emoji} {tipo} — {awb}",
+        })
+
+    payload = {
+        "awb": awb,
+        "base": sigla_base,
+        "motorista": primeiro_nome,
+        "texto_whatsapp": gerar_texto_whatsapp_acareacao(row, sigla_base),
+        "fotos": fotos_salvas,
+    }
+    caminho_json = os.path.join(PASTA_PROVAS_ACAREACAO, f"{awb}.json")
+    with open(caminho_json, "w", encoding="utf-8") as f_json:
+        json.dump(payload, f_json, ensure_ascii=False, indent=2)
+    return caminho_json
+
+
+def salvar_lote_whatsapp_acareacao(sigla_base, awbs):
+    awbs_limpos = [normalizar_codigo(a) for a in (awbs or []) if normalizar_codigo(a)]
+    if not awbs_limpos:
+        return None
+    os.makedirs(PASTA_PROVAS_ACAREACAO, exist_ok=True)
+    lote_id = f"{sigla_base}_{int(time.time())}"
+    caminho_lote = os.path.join(PASTA_PROVAS_ACAREACAO, f"lote_{lote_id}.json")
+    with open(caminho_lote, "w", encoding="utf-8") as f_lote:
+        json.dump({"base": sigla_base, "awbs": awbs_limpos}, f_lote, ensure_ascii=False, indent=2)
+    return lote_id
 
 
 def extrair_caminhos_data_pic(data_pic):
@@ -562,10 +641,34 @@ def enviar_resumo_acareacoes_telegram(bot, chat_id, df_final, sigla, fotos_por_a
 
         msg_resumo += f"👤 {primeiro_nome}: {qtd} pacote(s)\n"
 
-    msg_resumo += f"\n📦 *Total: {len(df_final)} acareação(ões)*"
-    bot.send_message(chat_id, msg_resumo, parse_mode="Markdown")
-
     fotos_mapa = fotos_por_awb or {}
+    awbs_salvos = []
+    for _, r_pac in df_final.iterrows():
+        awb_norm = normalizar_codigo(r_pac.get('AWB', ''))
+        if awb_norm:
+            try:
+                salvar_pacote_whatsapp_acareacao(r_pac, sigla, fotos=fotos_mapa.get(awb_norm) or [])
+                awbs_salvos.append(awb_norm)
+            except Exception as e_save:
+                print(f"[{sigla}] Aviso ao salvar pacote WhatsApp de {awb_norm}: {e_save}")
+
+    markup_resumo = None
+    if len(awbs_salvos) >= 2 and InlineKeyboardMarkup is not None and InlineKeyboardButton is not None:
+        try:
+            lote_id = salvar_lote_whatsapp_acareacao(sigla, awbs_salvos)
+            if lote_id:
+                markup_resumo = InlineKeyboardMarkup(row_width=1)
+                markup_resumo.add(
+                    InlineKeyboardButton(
+                        text=f"📤 Enviar TODAS ({len(awbs_salvos)}) p/ meu Whats (Fotos + Msg)",
+                        callback_data=f"wpp_lote|{lote_id}"
+                    )
+                )
+        except Exception as e_lote:
+            print(f"[{sigla}] Aviso ao salvar lote WhatsApp: {e_lote}")
+
+    msg_resumo += f"\n📦 *Total: {len(df_final)} acareação(ões)*"
+    bot.send_message(chat_id, msg_resumo, parse_mode="Markdown", reply_markup=markup_resumo)
 
     for _, r_pac in df_final.iterrows():
         awb_pac = str(r_pac.get('AWB', '')).strip()
@@ -582,7 +685,13 @@ def enviar_resumo_acareacoes_telegram(bot, chat_id, df_final, sigla, fotos_por_a
             markup_unico = InlineKeyboardMarkup(row_width=1)
             markup_unico.add(
                 InlineKeyboardButton(
-                    text=f"📲 Whats {primeiro_nome} — {awb_pac}",
+                    text=f"📤 Enviar p/ meu Whats (Fotos + Msg) — {primeiro_nome}",
+                    callback_data=f"wpp_acarea|{awb_norm}"
+                )
+            )
+            markup_unico.add(
+                InlineKeyboardButton(
+                    text=f"📲 Abrir Whats (só texto) — {awb_pac}",
                     url=url_wpp
                 )
             )

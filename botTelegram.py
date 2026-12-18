@@ -3,6 +3,7 @@ from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 import subprocess
 import sys
 import os
+import json
 import base64
 import urllib.parse
 import requests
@@ -45,6 +46,9 @@ URL_WEBHOOK_DRIVE = (os.getenv("URL_WEBHOOK_DRIVE") or URL_WEBHOOK_DRIVE_PADRAO)
 if "AKfycbw5jfWjFhxEatj1JhrZlPbs_0H5grj7F7zBZJjdLAZ9K7gyM2R1M_IY1OhkxccuS0FF" in URL_WEBHOOK_DRIVE:
     URL_WEBHOOK_DRIVE = URL_WEBHOOK_DRIVE_PADRAO
 URL_SITE_ACAREACAO = (os.getenv("URL_SITE") or "https://imileacarea.streamlit.app").strip().rstrip("/")
+WHATSAPP_API_URL = (os.getenv("WHATSAPP_API_URL") or "http://127.0.0.1:3001").strip().rstrip("/")
+WHATSAPP_DESTINO_ACAREACAO = (os.getenv("WHATSAPP_DESTINO_ACAREACAO") or "5531971463005@c.us").strip()
+PASTA_PROVAS_ACAREACAO = os.path.join(DIRETORIO_BASE_BOT, "acareacao_provas")
 
 _validacoes_lock = threading.Lock()
 _validacoes_em_andamento = set()
@@ -241,6 +245,106 @@ def handle_validacao_comprovante(call):
     finally:
         with _validacoes_lock:
             _validacoes_em_andamento.discard(chave_msg)
+
+
+def _enviar_acareacao_whatsapp_api(awb):
+    awb_seguro = re.sub(r'[^A-Za-z0-9_-]', '', str(awb or '').strip())
+    caminho_json = os.path.join(PASTA_PROVAS_ACAREACAO, f"{awb_seguro}.json")
+    if not os.path.isfile(caminho_json):
+        return False, f"Dados da acareação {awb_seguro} não encontrados (talvez seja antiga). Rode a extração novamente."
+
+    with open(caminho_json, "r", encoding="utf-8") as f:
+        dados = json.load(f)
+
+    payload = {
+        "chatId": WHATSAPP_DESTINO_ACAREACAO,
+        "message": dados.get("texto_whatsapp", ""),
+        "images": [
+            {"path": ft.get("path", ""), "caption": ft.get("caption", "")}
+            for ft in (dados.get("fotos") or [])
+            if ft.get("path") and os.path.isfile(ft.get("path"))
+        ],
+    }
+
+    try:
+        resp = requests.post(f"{WHATSAPP_API_URL}/send_acareacao", json=payload, timeout=45)
+        try:
+            res_json = resp.json()
+        except ValueError:
+            res_json = {}
+        if resp.status_code == 200 and res_json.get("success"):
+            qtd_fotos = res_json.get("fotos_enviadas", 0)
+            mot = dados.get("motorista", "MOTORISTA")
+            return True, f"{mot} ({awb_seguro}): {qtd_fotos} foto(s) + mensagem padrão"
+        return False, str(res_json.get("error") or f"HTTP {resp.status_code}")
+    except requests.exceptions.ConnectionError:
+        return False, "WhatsApp Bot offline na porta 3001. Inicie com 'node index.js' em c:\\bots\\whatsapp_bot."
+    except Exception as e:
+        return False, str(e)
+
+
+@bot.callback_query_handler(func=lambda call: bool(call.data) and call.data.startswith(("wpp_acarea|", "wpp_lote|")))
+def handle_enviar_acareacao_whatsapp(call):
+    partes = call.data.split("|", 1)
+    if len(partes) < 2:
+        bot.answer_callback_query(call.id, "Botão inválido.")
+        return
+
+    acao, alvo = partes[0], partes[1].strip()
+    chat_id = call.message.chat.id
+
+    if acao == "wpp_acarea":
+        bot.answer_callback_query(call.id, "📤 Enviando fotos + mensagem pro seu WhatsApp...")
+
+        def _worker_unico():
+            ok, info = _enviar_acareacao_whatsapp_api(alvo)
+            if ok:
+                bot.send_message(chat_id, f"✅ Enviado pro seu WhatsApp! ({info})\nAgora é só selecionar e encaminhar pro motorista.")
+            else:
+                bot.send_message(chat_id, f"❌ Não foi possível enviar {alvo} pro WhatsApp:\n{info}")
+
+        threading.Thread(target=_worker_unico, daemon=True).start()
+        return
+
+    if acao == "wpp_lote":
+        lote_seguro = re.sub(r'[^A-Za-z0-9_-]', '', alvo)
+        caminho_lote = os.path.join(PASTA_PROVAS_ACAREACAO, f"lote_{lote_seguro}.json")
+        if not os.path.isfile(caminho_lote):
+            bot.answer_callback_query(call.id, "⚠️ Lote não encontrado. Use os botões individuais.")
+            return
+
+        bot.answer_callback_query(call.id, "📤 Enviando todas as acareações pro seu WhatsApp...")
+
+        def _worker_lote():
+            try:
+                with open(caminho_lote, "r", encoding="utf-8") as f:
+                    lote = json.load(f)
+                awbs = lote.get("awbs") or []
+                if not awbs:
+                    bot.send_message(chat_id, "⚠️ Nenhuma acareação encontrada neste lote.")
+                    return
+
+                enviados = 0
+                erros = []
+                for idx_a, awb_item in enumerate(awbs):
+                    ok, info = _enviar_acareacao_whatsapp_api(awb_item)
+                    if ok:
+                        enviados += 1
+                    else:
+                        erros.append(f"{awb_item}: {info}")
+                        if "offline na porta 3001" in info:
+                            break
+                    if idx_a < len(awbs) - 1:
+                        time.sleep(1.2)
+
+                msg_res = f"✅ Enviadas {enviados}/{len(awbs)} acareação(ões) (fotos + mensagem padrão) pro seu WhatsApp!"
+                if erros:
+                    msg_res += "\n\n⚠️ Falhas:\n" + "\n".join(erros[:5])
+                bot.send_message(chat_id, msg_res)
+            except Exception as e:
+                bot.send_message(chat_id, f"❌ Erro ao enviar lote pro WhatsApp: {e}")
+
+        threading.Thread(target=_worker_lote, daemon=True).start()
 
 #sla e lat
 def executar_fluxo_sla(sigla, usuario, senha, chat_id):

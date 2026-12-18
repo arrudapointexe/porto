@@ -1,6 +1,7 @@
+import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 import pandas as pd
 
 from acareacoes import (
@@ -181,14 +182,22 @@ class TestAcareacoes(unittest.TestCase):
             ],
         }
 
-        enviar_resumo_acareacoes_telegram(bot_mock, 12345, df, "ITR", fotos_por_awb=fotos_por_awb)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch("acareacoes.PASTA_PROVAS_ACAREACAO", tmpdir):
+                enviar_resumo_acareacoes_telegram(bot_mock, 12345, df, "ITR", fotos_por_awb=fotos_por_awb)
 
         # 1º AWB tem 2 fotos -> send_media_group + mensagem de botão respondendo ao álbum
         self.assertEqual(bot_mock.send_media_group.call_count, 1)
         # send_message chamado para: resumo consolidado + botão do 1º AWB + card/botão do 2º AWB (sem fotos)
         self.assertEqual(bot_mock.send_message.call_count, 3)
-        # Confirma reply_to_message_id=999 no botão do 1º AWB
+        # Resumo consolidado com 2+ pacotes deve conter botão de lote wpp_lote|
+        markup_resumo = bot_mock.send_message.call_args_list[0].kwargs.get("reply_markup")
+        self.assertIsNotNone(markup_resumo)
+        self.assertTrue(markup_resumo.keyboard[0][0].callback_data.startswith("wpp_lote|"))
+        # Confirma reply_to_message_id=999 e botão wpp_acarea| no 1º AWB
         self.assertEqual(bot_mock.send_message.call_args_list[1].kwargs.get("reply_to_message_id"), 999)
+        markup_awb1 = bot_mock.send_message.call_args_list[1].kwargs.get("reply_markup")
+        self.assertEqual(markup_awb1.keyboard[0][0].callback_data, "wpp_acarea|3320165507496")
 
 
 if __name__ == "__main__":
