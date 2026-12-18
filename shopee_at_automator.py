@@ -246,15 +246,22 @@ def _extrair_responsavel_do_bloco(texto_bloco):
         if limpo:
             return limpo
 
-    # 2. Outros rótulos comuns (Motorista / Driver / Entregue por)
+    # 2. Formato direto com ID entre colchetes do SPX: "[543651]AFONSO SOARES DE CARVALHO"
+    m_id = re.search(r"\[\s*\d{3,10}\s*\]\s*([A-ZÀ-ÿ][A-ZÀ-ÿa-z0-9\s\.\-]{2,70})", texto_bloco)
+    if m_id:
+        limpo = _limpar_operador_spx(m_id.group(1))
+        if limpo:
+            return limpo
+
+    # 3. Outros rótulos comuns (Motorista / Driver / Entregue por / Baixado por)
     padroes = [
-        r"(?:motorista|entregador|driver(?:\s*name)?|respons[áa]vel|entregue\s*por|delivered\s*by|baixado\s*por)\s*[:\-]?\s*(?:\[\s*\d+\s*\]\s*)?([A-ZÀ-ÿa-z][A-ZÀ-ÿa-z0-9\s\.\-\(\)]{2,60})",
+        r"(?:motorista|entregador|driver(?:\s*name)?|respons[áa]vel|entregue\s+(?:por|pelo(?:\s+motorista|\s+entregador)?)|delivered\s*by|baixado\s*por|signed\s*by)\s*[:\-]?\s*(?:\[\s*\d+\s*\]\s*)?([A-ZÀ-ÿa-z][A-ZÀ-ÿa-z0-9\s\.\-\(\)]{2,60})",
     ]
     for padrao in padroes:
         m = re.search(padrao, texto_bloco, re.IGNORECASE)
         if m:
             limpo = _limpar_operador_spx(m.group(1))
-            if limpo and not re.match(r"^(br\d+|at\d+|sim|não|nao|normal)$", limpo, re.IGNORECASE):
+            if limpo and not re.match(r"^(br\d+|at\d+|sim|não|nao|normal|cliente|destinat[áa]rio|recebedor)$", limpo, re.IGNORECASE):
                 return limpo
     return ""
 
@@ -364,8 +371,8 @@ def _extrair_info_pedido_spx(page, codigo_rastreio):
         const eventosTimeline = timelineItems.map(item => {
             const tagEl = item.querySelector('.status-tag-icon, .ssc-tag');
             const infoSpans = Array.from(item.querySelectorAll('span.info, .info')).map(s => clean(s.innerText)).filter(Boolean);
-            const operadorSpan = infoSpans.find(t => /^(operador|operator)\s*:/i.test(t)) || '';
-            const mensagemSpan = infoSpans.find(t => /^(mensagem|message)\s*:/i.test(t)) || '';
+            const operadorSpan = infoSpans.find(t => /(operador|operator|motorista|entregador|driver)\s*:/i.test(t)) || '';
+            const mensagemSpan = infoSpans.find(t => /(mensagem|message)\s*:/i.test(t)) || '';
             const dataEl = item.querySelector('.history-date');
             return {
                 statusTag: tagEl ? clean(tagEl.innerText) : '',
@@ -401,7 +408,7 @@ def _extrair_info_pedido_spx(page, codigo_rastreio):
         return {
             headerStatuses,
             ultimoEvento,
-            eventosRecentes: eventosTimeline.slice(-5).reverse(),
+            eventosRecentes: eventosTimeline.slice(-10).reverse(),
             campos,
             atAtual: atMatches.length ? atMatches[0] : '',
             hasTimeline: eventosTimeline.length > 0 || Boolean(document.querySelector('.order-tracking-box, .timeline-wrapper')),
@@ -487,7 +494,7 @@ def _extrair_info_pedido_spx(page, codigo_rastreio):
             if op:
                 responsavel = op
                 break
-            op_msg = _extrair_responsavel_do_bloco(ev.get("mensagem", "") + " " + ev.get("textoCompleto", ""))
+            op_msg = _extrair_responsavel_do_bloco(ev.get("mensagem", "") + "\n" + ev.get("textoCompleto", ""))
             if op_msg:
                 responsavel = op_msg
                 break
@@ -504,6 +511,8 @@ def _extrair_info_pedido_spx(page, codigo_rastreio):
                             break
                 if responsavel:
                     break
+
+        print(f"[SPX] {codigo_rastreio} | responsavel='{responsavel}'", file=sys.stderr)
 
     return {
         "logado": True,
@@ -734,18 +743,17 @@ def processar_lote_shopee(entradas):
                         }
 
                     elif cat == "delivering":
-                        quem = f"*{responsavel}*" if responsavel else "*(motorista/app não identificado na tela — conferir no SPX)*"
-                        extra_at = f" | Tarefa: `{at_atual}`" if at_atual else ""
+                        quem = f"*{responsavel}*" if responsavel else "*(motorista não identificado no SPX)*"
                         resultados[codigo] = {
                             "ok": True,
-                            "linha": f"🚚 `{codigo}`\n*Em Rota (Delivering):* está no app de {quem}{extra_at}.",
+                            "linha": f"🚚 `{codigo}`\nNo app de {quem}",
                         }
 
                     elif cat == "delivered":
-                        quem = f"*{responsavel}*" if responsavel else "*(responsável não visível na tela — conferir no SPX)*"
+                        quem = f"*{responsavel}*" if responsavel else "*(responsável não identificado no SPX)*"
                         resultados[codigo] = {
                             "ok": True,
-                            "linha": f"✅ `{codigo}`\n*Já Entregue (Delivered):* baixado por {quem}.",
+                            "linha": f"✅ `{codigo}`\nBaixado por {quem}",
                         }
 
                     elif cat == "intercept_return":
