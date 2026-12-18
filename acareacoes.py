@@ -66,6 +66,58 @@ def normalizar_codigo(codigo):
     return str(codigo or "").strip().replace(" ", "")
 
 
+def calcular_prazo_48h_uteis(data_criacao_texto, prazo_fallback="N/A"):
+    """
+    Calcula o prazo de fechamento como +48h em dias úteis (segunda a sexta)
+    a partir da Data de Criação ('Create Time' / 'Criar Tempo').
+    Exemplos:
+      - Segunda 10:30  -> Quarta 10:30
+      - Quinta 14:00   -> Segunda 14:00 (pula sábado e domingo)
+      - Sexta 09:15    -> Terça 09:15 (pula sábado e domingo)
+      - Sábado/Domingo -> conta 48h úteis a partir de segunda 00:00 (Terça 23:59:59)
+    Retorna string no formato 'YYYY-MM-DD HH:MM:SS' (compatível com o Portal e WhatsApp).
+    """
+    texto = str(data_criacao_texto or "").strip()
+    if not texto or texto.lower() in {"nan", "none", "n/a", "-"}:
+        return str(prazo_fallback or "N/A").strip() or "N/A"
+
+    dt = None
+    formatos = (
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%d/%m/%Y %H:%M:%S",
+        "%d/%m/%Y %H:%M",
+        "%d-%m-%Y %H:%M:%S",
+        "%d-%m-%Y %H:%M",
+    )
+    for fmt in formatos:
+        try:
+            dt = datetime.strptime(texto[:19] if len(fmt) > 16 else texto[:16], fmt)
+            break
+        except Exception:
+            continue
+
+    if dt is None:
+        return str(prazo_fallback or "N/A").strip() or "N/A"
+
+    # Se criado no fim de semana (5=sábado, 6=domingo), começa a contar na segunda 00:00 -> 48h úteis = terça 23:59:59
+    if dt.weekday() >= 5:
+        dias_ate_segunda = 7 - dt.weekday()
+        segunda_inicio = (dt + timedelta(days=dias_ate_segunda)).replace(hour=0, minute=0, second=0, microsecond=0)
+        prazo_dt = segunda_inicio + timedelta(days=2) - timedelta(seconds=1)
+        return prazo_dt.strftime("%Y-%m-%d %H:%M:%S")
+
+    # Criado de segunda a sexta: avança 2 dias úteis (48h úteis) preservando o horário
+    dias_uteis_restantes = 2
+    prazo_dt = dt
+    while dias_uteis_restantes > 0:
+        prazo_dt += timedelta(days=1)
+        if prazo_dt.weekday() < 5:
+            dias_uteis_restantes -= 1
+
+    return prazo_dt.strftime("%Y-%m-%d %H:%M:%S")
+
+
 def formatar_prazo_acareacao(prazo_planilha):
     prazo_texto = str(prazo_planilha or "").strip()
     if not prazo_texto or prazo_texto.lower() in ['nan', 'none', 'n/a']:
@@ -260,7 +312,7 @@ def remover_awbs_ausentes_da_planilha(valores, awbs_ativos):
     return linhas_filtradas
 
 
-def sincronizar_linhas_da_planilha(linhas_existentes, dados_para_nuvem, awbs_ativos):
+def sincronizar_linhas_da_planilha(linhas_existentes, dados_para_nuvem, awbs_ativos, prazos_por_awb=None):
     if not dados_para_nuvem:
         return linhas_existentes or []
 
@@ -269,13 +321,14 @@ def sincronizar_linhas_da_planilha(linhas_existentes, dados_para_nuvem, awbs_ati
     if not linhas_existentes:
         return dados_para_nuvem
 
+    linhas_existentes = [list(r) for r in linhas_existentes]
     header_existente = [str(c).strip() for c in linhas_existentes[0]]
 
     # Validação de segurança: o cabeçalho existente DEVE conter 'AWB' e ter pelo menos 5 colunas.
     # Caso contrário, a planilha está corrompida, vazia ou foi limpa incorretamente.
-    # Nesse caso, usamos a estrutura e dados completos de 'dados_para_nuvem'.
+    # Nesse caso, usamos a estrutura e dados completos de 'dados_para_nuvem' (somente se houver dados novos).
     has_awb = any("awb" in h.lower() for h in header_existente)
-    if not has_awb or len(header_existente) < 5:
+    if (not has_awb or len(header_existente) < 5) and len(dados_para_nuvem) > 1:
         return dados_para_nuvem
 
     # 1. Se existir uma coluna vazia (ex: adicionada recentemente entre AWB e Motorista), nomeia como 'Número de Referência'
@@ -376,6 +429,32 @@ def sincronizar_linhas_da_planilha(linhas_existentes, dados_para_nuvem, awbs_ati
                             r.extend([""] * (idx_ref - len(r)))
                             r.append(val_novo)
 
+    # Atualiza 'Prazo do Processo' nas linhas existentes quando tiver sido recalculado (ex: corrigindo prazos errados de 2027)
+    prazos_lookup = {}
+    if prazos_por_awb:
+        for k, v in prazos_por_awb.items():
+            k_norm = normalizar_codigo(k)
+            v_txt = str(v or "").strip()
+            if k_norm and v_txt and v_txt.upper() != "N/A":
+                prazos_lookup[k_norm] = v_txt
+    for awb_novo, d_novo in novos_por_awb.items():
+        v_txt = str(d_novo.get("Prazo do Processo", "")).strip()
+        if v_txt and v_txt.upper() != "N/A":
+            prazos_lookup[awb_novo] = v_txt
+
+    idx_prazo = next((i for i, h in enumerate(header_existente) if "prazo" in h.lower()), -1)
+    if idx_prazo >= 0 and prazos_lookup:
+        for r in linhas_finais[1:]:
+            if len(r) > idx_awb_existente:
+                awb = normalizar_codigo(r[idx_awb_existente])
+                if awb in prazos_lookup:
+                    prazo_novo = prazos_lookup[awb]
+                    if idx_prazo < len(r):
+                        r[idx_prazo] = prazo_novo
+                    else:
+                        r.extend([""] * (idx_prazo - len(r)))
+                        r.append(prazo_novo)
+
     # Garantir tamanho homogêneo das linhas
     max_len = len(header_existente)
     for r in linhas_finais:
@@ -385,7 +464,7 @@ def sincronizar_linhas_da_planilha(linhas_existentes, dados_para_nuvem, awbs_ati
     return linhas_finais
 
 
-def enviar_para_google_sheets(df_final, sigla, bot=None, chat_id=None, awbs_ativos=None):
+def enviar_para_google_sheets(df_final, sigla, bot=None, chat_id=None, awbs_ativos=None, prazos_por_awb=None):
     msg = f"☁️ Enviando dados para a aba {sigla} no Google Sheets..."
     print(msg)
     if bot and chat_id: bot.send_message(chat_id, msg)
@@ -415,7 +494,12 @@ def enviar_para_google_sheets(df_final, sigla, bot=None, chat_id=None, awbs_ativ
             if not linhas_existentes:
                 planilha.update('A1', dados_para_nuvem)
             else:
-                linhas_finais = sincronizar_linhas_da_planilha(linhas_existentes, dados_para_nuvem, awbs_ativos_norm)
+                linhas_finais = sincronizar_linhas_da_planilha(
+                    linhas_existentes,
+                    dados_para_nuvem,
+                    awbs_ativos_norm,
+                    prazos_por_awb=prazos_por_awb,
+                )
                 planilha.clear()
                 if linhas_finais:
                     planilha.update('A1', linhas_finais)
@@ -502,13 +586,33 @@ def rodar_automacao_acareacao(sigla, usuario, senha, bot=None, chat_id=None, mod
                             try {
                                 const itens = [];
                                 const rows = document.querySelectorAll("tbody tr");
-                                const headers = Array.from(document.querySelectorAll("thead th")).map(h => {
-                                    const txt = (h.textContent || "").trim();
-                                    const title = (h.getAttribute("title") || "").trim();
-                                    return (title && title.length > txt.length) ? title : txt;
-                                });
+                                const extrairTextoCompleto = (el) => {
+                                    if (!el) return "";
+                                    const txt = (el.textContent || "").trim();
+                                    const directTitle = (el.getAttribute("title") || "").trim();
+                                    const childWithTitle = el.querySelector("[title]");
+                                    const childTitle = childWithTitle ? (childWithTitle.getAttribute("title") || "").trim() : "";
+                                    const melhorTitle = directTitle.length >= childTitle.length ? directTitle : childTitle;
+                                    if (melhorTitle && (txt.endsWith("...") || melhorTitle.length > txt.length)) {
+                                        return melhorTitle;
+                                    }
+                                    return txt;
+                                };
+                                const headers = Array.from(document.querySelectorAll("thead th")).map(h => extrairTextoCompleto(h));
 
                                 const awbIndex = headers.findIndex(h => h.includes("Related AWB") || h.includes("Waybill") || h.includes("AWB"));
+                                const createIndex = headers.findIndex(h => {
+                                    const hl = h.toLowerCase();
+                                    return (
+                                        hl.includes("create time") ||
+                                        hl.includes("creation time") ||
+                                        hl.includes("created time") ||
+                                        hl.includes("criar tempo") ||
+                                        hl.includes("criar te") ||
+                                        hl.includes("hora de cria") ||
+                                        hl.includes("data de cria")
+                                    );
+                                });
                                 const prazoIndex = headers.findIndex(h => h.includes("Deadline Process Time") || h.includes("Prazo"));
                                 const statusIndex = headers.findIndex(h => h.includes("Handling Status") || h.includes("Status") || h.includes("Estado"));
                                 const subTypeIndex = headers.findIndex(h => h.includes("Ticket Sub Type") || h.includes("Sub Type") || h.includes("Subtipo"));
@@ -543,6 +647,7 @@ def rodar_automacao_acareacao(sigla, usuario, senha, bot=None, chat_id=None, mod
 
                                     if (status.includes("Processing")) {
                                         let codigo = "";
+                                        let data_criacao = "";
                                         let prazo = "N/A";
                                         let sub_tipo = "N/A";
                                         let ultima_resposta = "";
@@ -557,8 +662,12 @@ def rodar_automacao_acareacao(sigla, usuario, senha, bot=None, chat_id=None, mod
                                             if (match) codigo = match[0];
                                         }
 
+                                        if (createIndex >= 0 && cells[createIndex]) {
+                                            data_criacao = extrairTextoCompleto(cells[createIndex]);
+                                        }
+
                                         if (prazoIndex >= 0 && cells[prazoIndex]) {
-                                            prazo = cells[prazoIndex].textContent.trim();
+                                            prazo = extrairTextoCompleto(cells[prazoIndex]);
                                         }
                                         
                                         if (subTypeIndex >= 0 && cells[subTypeIndex]) {
@@ -569,13 +678,14 @@ def rodar_automacao_acareacao(sigla, usuario, senha, bot=None, chat_id=None, mod
                                             ultima_resposta = (cells[replyIndex].textContent || "").trim();
                                         }
 
-                                        if (codigo) itens.push({ codigo, prazo, sub_tipo, ultima_resposta });
+                                        if (codigo) itens.push({ codigo, data_criacao, prazo, sub_tipo, ultima_resposta });
                                     }
                                 });
                                 return {
                                     sucesso: true,
                                     itens: itens,
                                     total_linhas: totalLinhas,
+                                    create_header: createIndex >= 0 ? headers[createIndex] : null,
                                     reply_header: replyIndex >= 0 ? headers[replyIndex] : null
                                 };
                             } catch(e) {
@@ -585,6 +695,8 @@ def rodar_automacao_acareacao(sigla, usuario, senha, bot=None, chat_id=None, mod
                         if res and res.get('sucesso'): 
                             codigos_prazos.extend(res.get('itens', []))
                             total_linhas_lidas_tabela += int(res.get('total_linhas', 0) or 0)
+                            if res.get('create_header'):
+                                print(f"[{sigla}] Coluna de criação detectada: '{res.get('create_header')}'")
                             if res.get('reply_header'):
                                 coluna_resposta_encontrada = res.get('reply_header')
                         elif res and not res.get('sucesso'):
@@ -603,9 +715,16 @@ def rodar_automacao_acareacao(sigla, usuario, senha, bot=None, chat_id=None, mod
                     ignorados_respondidos += 1
                     continue
                 codigo = str(item.get('codigo', '')).strip()
-                if codigo: codigos_map[codigo] = item
+                if codigo:
+                    item['prazo'] = calcular_prazo_48h_uteis(item.get('data_criacao', ''), item.get('prazo', 'N/A'))
+                    codigos_map[codigo] = item
 
             codigos_finais = list(codigos_map.values())
+            prazos_por_awb = {
+                normalizar_codigo(c): item.get('prazo', '')
+                for c, item in codigos_map.items()
+                if item.get('prazo') and str(item.get('prazo')).upper() != 'N/A'
+            }
             log(f"Total de códigos Processing sem resposta: {len(codigos_finais)} (ignorados já respondidos/fechados: {ignorados_respondidos})")
 
             if modo_incremental:
@@ -631,14 +750,23 @@ def rodar_automacao_acareacao(sigla, usuario, senha, bot=None, chat_id=None, mod
 
                 if not codigos_finais:
                     awbs_resolvidos = awbs_existentes - awbs_ativos
-                    if planilha is not None and linhas_existentes and awbs_resolvidos and total_linhas_lidas_tabela > 0:
-                        try:
-                            linhas_limpas = remover_awbs_ausentes_da_planilha(linhas_existentes, awbs_ativos)
-                            planilha.clear()
-                            planilha.update('A1', linhas_limpas)
-                            log(f"🧹 {len(awbs_resolvidos)} acareação(ões) já respondida(s)/fechada(s) removida(s) da planilha {sigla}.")
-                        except Exception as e_limpa:
-                            log(f"⚠️ Não foi possível remover itens respondidos da planilha: {e_limpa}")
+                    if planilha is not None and linhas_existentes and total_linhas_lidas_tabela > 0:
+                        linhas_atualizadas = sincronizar_linhas_da_planilha(
+                            linhas_existentes,
+                            [linhas_existentes[0]],
+                            awbs_ativos,
+                            prazos_por_awb=prazos_por_awb,
+                        )
+                        if linhas_atualizadas != linhas_existentes:
+                            try:
+                                planilha.clear()
+                                planilha.update('A1', linhas_atualizadas)
+                                if awbs_resolvidos:
+                                    log(f"🧹 {len(awbs_resolvidos)} acareação(ões) já respondida(s)/fechada(s) removida(s) e prazos atualizados na planilha {sigla}.")
+                                else:
+                                    log(f"🕒 Prazos (48h úteis) atualizados na planilha {sigla}.")
+                            except Exception as e_limpa:
+                                log(f"⚠️ Não foi possível atualizar a planilha: {e_limpa}")
                     log("Nenhum código novo para detalhar. Finalizando sem gastar descriptografia adicional...")
                     return None
             else:
@@ -852,7 +980,14 @@ def rodar_automacao_acareacao(sigla, usuario, senha, bot=None, chat_id=None, mod
                 df_final.to_excel(nome_arquivo, index=False)
                 
                 log(f"Planilha local gerada na pasta '{pasta_base}', subindo para a nuvem...")
-                enviar_para_google_sheets(df_final, sigla, bot, chat_id, awbs_ativos=awbs_ativos)
+                enviar_para_google_sheets(
+                    df_final,
+                    sigla,
+                    bot,
+                    chat_id,
+                    awbs_ativos=awbs_ativos,
+                    prazos_por_awb=prazos_por_awb,
+                )
                 
                 # ==========================================
                 # MENSAGEM COM O RESUMO DOS MOTORISTAS (LIMPO) + BOTÕES WHATSAPP
