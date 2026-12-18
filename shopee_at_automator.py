@@ -744,10 +744,41 @@ def _criar_at_para_codigos(page, codigos_elegiveis):
     at_code = _capturar_codigo_at()
 
     btn_concluido = page.locator("button", has_text=re.compile(r"Concluído|Complete|Finish", re.IGNORECASE)).first
+    btn_concluido.wait_for(state="visible", timeout=15000)
     btn_concluido.click()
-    page.wait_for_timeout(2500)
+    page.wait_for_timeout(1200)
 
-    # Caso só apareça depois de concluir, captura também após o clique
+    # Clica no botão "Confirmar" do modal de confirmação após clicar em Concluído
+    confirmou_modal = False
+    seletores_confirmar = [
+        ".ssc-dialog button, .ssc-modal button, .el-dialog button, .el-message-box button, [role='dialog'] button, .ant-modal button",
+        "button.ssc-react-button-primary, button.ssc-btn-type-primary, button.el-button--primary",
+        "button",
+    ]
+    regex_confirmar = re.compile(r"^\s*(Confirmar|Confirm|Sim|Yes|OK)\s*$", re.IGNORECASE)
+    for tentativa_conf in range(12):
+        for sel_conf in seletores_confirmar:
+            try:
+                cand_conf = page.locator(sel_conf).filter(has_text=regex_confirmar)
+                qtd_c = cand_conf.count()
+                for idx_c in range(qtd_c - 1, -1, -1):
+                    btn_c = cand_conf.nth(idx_c)
+                    if btn_c.is_visible(timeout=200):
+                        btn_c.click(force=True)
+                        confirmou_modal = True
+                        print(f"[SPX AT] Botão 'Confirmar' clicado após Concluído (AT={at_code}).", file=sys.stderr, flush=True)
+                        break
+            except Exception:
+                pass
+            if confirmou_modal:
+                break
+        if confirmou_modal:
+            break
+        page.wait_for_timeout(500)
+
+    page.wait_for_timeout(2500 if confirmou_modal else 1500)
+
+    # Caso só apareça depois de concluir/confirmar, captura também após o clique
     if not at_code:
         at_code = _capturar_codigo_at()
 
@@ -933,6 +964,10 @@ def processar_lote_shopee(entradas):
     with sync_playwright() as p:
         try:
             with sessao_shopee(p, user_data_dir=USER_DATA_DIR, headless_fallback=MODO_HEADLESS_SHOPEE) as page:
+                try:
+                    page.on("dialog", lambda d: d.accept())
+                except Exception:
+                    pass
                 resultados, at_criada, erro_sessao = _executar_lote_na_pagina(page, codigos_validos)
                 if erro_sessao:
                     return False, erro_sessao
@@ -991,6 +1026,10 @@ def iniciar_worker_persistente(porta=3002, idle_segundos=900):
             pw = sync_playwright().start()
             ctx_sessao = sessao_shopee(pw, user_data_dir=USER_DATA_DIR, headless_fallback=MODO_HEADLESS_SHOPEE)
             page = ctx_sessao.__enter__()
+            try:
+                page.on("dialog", lambda d: d.accept())
+            except Exception:
+                pass
             try:
                 page.set_default_navigation_timeout(60000)
                 page.goto("https://spx.shopee.com.br/#/orderTracking", wait_until="domcontentloaded")
