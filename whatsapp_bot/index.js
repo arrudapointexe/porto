@@ -43,7 +43,7 @@ const recentMediaByKey = {};    // key -> [{ msgObj, time }]
 const pendingAlbumsByKey = {};  // key -> { chatId, replyToMsgId, mediaMsgs: [], extraCodes: Set, timer }
 const sentByBotIds = new Set(); // evita loop em mensagens enviadas pelo próprio bot
 const resolvedDestinoCache = new Map(); // cache de destino resolvido (ex: 5531971463005@c.us -> 278842648350765@lid)
-let ultimoChatPvdConhecido = null;
+let meuProprioLid = null; // LID oficial da conta conectada (ex: 278842648350765@lid)
 const processingQueue = [];
 let isProcessingQueue = false;
 
@@ -76,8 +76,11 @@ function chatAutorizado(msg, chatId) {
 
     if (MODO_TESTE_PVD) {
         if (isGroup) return false;
-        // Aceita seu número (recebido ou enviado para si mesmo no privado)
-        return ehNumeroTeste(chatId) || ehNumeroTeste(msg.from) || ehNumeroTeste(msg.to) || ehNumeroTeste(msg.author);
+        // Só autoriza o PRÓPRIO chat privado (nunca conversas com terceiros onde msg.from é você!)
+        if (meuProprioLid && idStr === meuProprioLid) return true;
+        if (ehNumeroTeste(idStr)) return true;
+        if (!msg.fromMe && ehNumeroTeste(msg.from)) return true;
+        return false;
     }
 
     if (isGroup) {
@@ -331,6 +334,24 @@ function start(client) {
     console.log('✅ Robô do WhatsApp conectado e ouvindo mensagens!');
     console.log(`🔒 Modo Teste PVD: ${MODO_TESTE_PVD ? 'ATIVO (somente ' + NUMEROS_TESTE_PVD.join(', ') + ')' : 'DESATIVADO (Produção)'}`);
 
+    // Descobre o @lid oficial da própria conta assim que conectar
+    if (client.page && typeof client.page.evaluate === 'function') {
+        client.page.evaluate(() => {
+            try {
+                const lid = window.WPP?.conn?.getMyUserLid?.() || window.WPP?.whatsapp?.UserPrefs?.getMaybeMeLidUser?.();
+                if (!lid) return null;
+                return typeof lid === 'string' ? lid : (lid._serialized || (lid.user && lid.server ? `${lid.user}@${lid.server}` : null));
+            } catch (_) {
+                return null;
+            }
+        }).then((lid) => {
+            if (lid && String(lid).includes('@lid')) {
+                meuProprioLid = String(lid).trim();
+                console.log(`🪪 Próprio LID detectado: ${meuProprioLid}`);
+            }
+        }).catch(() => {});
+    }
+
     client.onAnyMessage(async (msg) => {
         try {
             const msgIdStr = typeof msg.id === 'string' ? msg.id : (msg.id && msg.id._serialized ? msg.id._serialized : '');
@@ -338,9 +359,6 @@ function start(client) {
 
             const chatId = obterChatDestino(msg);
             if (!chatAutorizado(msg, chatId)) return;
-            if (chatId && !String(chatId).endsWith('@g.us') && (msg.fromMe || ehNumeroTeste(chatId) || ehNumeroTeste(msg.from) || ehNumeroTeste(msg.to))) {
-                ultimoChatPvdConhecido = String(chatId);
-            }
 
             const senderKey = `${chatId}::${msg.author || msg.from || 'self'}`;
             const msgText = (msg.type === 'chat') ? (msg.body || '') : (msg.caption || '');
@@ -447,11 +465,11 @@ async function resolverChatDestino(client, chatIdSolicitado) {
     if (envDestino) {
         return envDestino.includes('@') ? envDestino : `${extrairDigitos(envDestino)}@c.us`;
     }
-    if (ultimoChatPvdConhecido) return ultimoChatPvdConhecido;
+    if (meuProprioLid) return meuProprioLid;
     try {
         if (typeof client.getWid === 'function') {
             const wid = extrairIdSerializado(await client.getWid());
-            if (wid) return wid;
+            if (wid && wid.includes('@')) return wid;
         }
     } catch (_) {}
     return `${NUMEROS_TESTE_PVD[0]}@c.us`;
@@ -461,7 +479,7 @@ async function resolverCandidatosDestino(client, destinoPrincipal) {
     const candidatos = [];
     const add = (id) => {
         const s = extrairIdSerializado(id);
-        if (s && !candidatos.includes(s)) candidatos.push(s);
+        if (s && s.includes('@') && !candidatos.includes(s)) candidatos.push(s);
     };
 
     // 0. Se já descobrimos um LID/WID que funcionou antes para este destino, tenta ele primeiro
@@ -473,7 +491,7 @@ async function resolverCandidatosDestino(client, destinoPrincipal) {
 
     // 1. Se for o próprio número de teste/PVD, lê direto o LID oficial do WhatsApp Web (WPP.conn.getMyUserLid)
     if (ehProprioNumero) {
-        if (ultimoChatPvdConhecido) add(ultimoChatPvdConhecido);
+        if (meuProprioLid) add(meuProprioLid);
         if (client.page && typeof client.page.evaluate === 'function') {
             try {
                 const meuInfo = await client.page.evaluate(() => {
@@ -481,7 +499,7 @@ async function resolverCandidatosDestino(client, destinoPrincipal) {
                     const pushWid = (w) => {
                         if (!w) return;
                         const s = typeof w === 'string' ? w : (w._serialized || (w.user && w.server ? `${w.user}@${w.server}` : ''));
-                        if (s) out.push(String(s).trim());
+                        if (s && String(s).includes('@')) out.push(String(s).trim());
                     };
                     try { if (window.WPP?.conn?.getMyUserLid) pushWid(window.WPP.conn.getMyUserLid()); } catch (_) {}
                     try { if (window.WPP?.conn?.getMyUserId) pushWid(window.WPP.conn.getMyUserId()); } catch (_) {}
@@ -494,38 +512,20 @@ async function resolverCandidatosDestino(client, destinoPrincipal) {
                     return [...new Set(out)];
                 });
                 for (const idMeu of (meuInfo || [])) {
-                    if (idMeu.endsWith('@lid')) add(idMeu);
-                    else variantes.push(idMeu);
+                    if (idMeu.endsWith('@lid')) {
+                        meuProprioLid = idMeu;
+                        add(idMeu);
+                    } else {
+                        variantes.push(idMeu);
+                    }
                 }
             } catch (_) {}
         }
         try {
-            if (typeof client.getHostDevice === 'function') {
-                const host = await client.getHostDevice();
-                if (host) {
-                    add(host.lid);
-                    add(host.wid);
-                    add(host.id);
-                    if (host.phone && host.phone.wa_version) {
-                        add(host.me);
-                    }
-                }
-            }
-        } catch (_) {}
-        try {
             if (typeof client.getWid === 'function') {
                 const wid = extrairIdSerializado(await client.getWid());
-                if (wid) {
+                if (wid && wid.includes('@')) {
                     variantes.push(wid);
-                    if (typeof client.getPnLidEntry === 'function') {
-                        try {
-                            const entry = await client.getPnLidEntry(wid);
-                            if (entry) {
-                                add(entry.lid);
-                                add(entry.phoneNumber);
-                            }
-                        } catch (_) {}
-                    }
                 }
             }
         } catch (_) {}
@@ -545,7 +545,7 @@ async function resolverCandidatosDestino(client, destinoPrincipal) {
                     const pushWid = (w) => {
                         if (!w) return;
                         const s = typeof w === 'string' ? w : (w._serialized || (w.user && w.server ? `${w.user}@${w.server}` : ''));
-                        if (s) out.push(String(s).trim());
+                        if (s && String(s).includes('@')) out.push(String(s).trim());
                     };
                     try {
                         if (window.WPP?.contact?.getPnLidEntry) {
@@ -562,12 +562,6 @@ async function resolverCandidatosDestino(client, destinoPrincipal) {
                             if (q) {
                                 pushWid(q.lid);
                                 pushWid(q.wid);
-                                if (q.wid && window.WPP?.contact?.getPnLidEntry) {
-                                    try {
-                                        const e2 = await window.WPP.contact.getPnLidEntry(q.wid);
-                                        if (e2) pushWid(e2.lid);
-                                    } catch (_) {}
-                                }
                             }
                         }
                     } catch (_) {}
@@ -576,49 +570,12 @@ async function resolverCandidatosDestino(client, destinoPrincipal) {
                 for (const idRes of (lidsEncontrados || [])) add(idRes);
             } catch (_) {}
         }
-        if (typeof client.getPnLidEntry === 'function') {
-            try {
-                const entry = await client.getPnLidEntry(v);
-                if (entry) {
-                    add(entry.lid);
-                    add(entry.phoneNumber);
-                }
-            } catch (_) {}
-        }
-        if (typeof client.checkNumberStatus === 'function') {
-            try {
-                const st = await client.checkNumberStatus(v);
-                const verifiedId = extrairIdSerializado(st && st.id);
-                if (verifiedId) {
-                    if (typeof client.getPnLidEntry === 'function') {
-                        try {
-                            const entry2 = await client.getPnLidEntry(verifiedId);
-                            if (entry2 && entry2.lid) add(entry2.lid);
-                        } catch (_) {}
-                    }
-                    add(verifiedId);
-                }
-            } catch (_) {}
-        }
         add(v);
-    }
-
-    // 3. Fallback extra: busca o chat do próprio número na lista de conversas abertas
-    if (ehProprioNumero && typeof client.listChats === 'function') {
-        try {
-            const chats = await client.listChats({ onlyUsers: true });
-            for (const c of (chats || [])) {
-                const cid = extrairIdSerializado(c && c.id);
-                if (cid && (ehNumeroTeste(cid) || (c.contact && c.contact.isMe) || c.isMe)) {
-                    add(cid);
-                }
-            }
-        } catch (_) {}
     }
 
     // Prioriza @lid antes de @c.us (WhatsApp Web 2.3000+ exige LID quando o usuário já migrou)
     candidatos.sort((a, b) => {
-        const score = (x) => (x === emCache ? 0 : x.endsWith('@lid') ? 1 : 2);
+        const score = (x) => (x === emCache ? 0 : x === meuProprioLid ? 1 : x.endsWith('@lid') ? 2 : 3);
         return score(a) - score(b);
     });
 

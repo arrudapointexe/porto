@@ -11,7 +11,8 @@
   "license": "ISC",
   "type": "commonjs",
   "dependencies": {
-    "@wppconnect-team/wppconnect": "^2.2.7",
+    "@wppconnect-team/wppconnect": "^2.4.8",
+    "express": "^5.3.0",
     "puppeteer": "^25.7.0"
   }
 }
