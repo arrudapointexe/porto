@@ -217,45 +217,57 @@ def _classificar_texto_status(texto_status):
 
 def _limpar_operador_spx(texto_operador):
     """
-    Limpa strings do SPX como:
-      'operador: [543651]AFONSO SOARES DE CARVALHO' -> 'AFONSO SOARES DE CARVALHO'
+    Limpa strings do SPX preservando o ID do motorista quando presente e removendo textos extras/contato:
+      'operador: [543651]AFONSO SOARES DE CARVALHO' -> '[543651] AFONSO SOARES DE CARVALHO'
+      'mensagem: Pedido em precesso de entrega. Motorista:[96032] RANDLER JUNIOR PINHEIRO ARAUJO; Contato: 31993053829'
+          -> '[96032] RANDLER JUNIOR PINHEIRO ARAUJO'
       'operador: system' -> ''
     """
     if not texto_operador:
         return ""
     t = re.sub(r"\s+", " ", str(texto_operador)).strip()
-    t = re.sub(r"^(?:operador|operator|motorista|driver|entregador)\s*[:\-]\s*", "", t, flags=re.IGNORECASE).strip()
-    # Remove prefixo de ID numérico entre colchetes, ex: [543651]AFONSO SOARES DE CARVALHO
-    t = re.sub(r"^\[\s*\d+\s*\]\s*", "", t).strip()
-    # Remove eventuais restos de telefone/contato após vírgula
-    t = re.split(r",\s*(?:contato|telefone|phone|tel)\b", t, maxsplit=1, flags=re.IGNORECASE)[0].strip(" -|:,;")
+
+    # Se vier uma mensagem inteira contendo "Motorista:[ID] NOME; Contato: ...", extrai direto o "[ID] NOME"
+    m_id = re.search(r"(\[\s*\d{3,10}\s*\])\s*([^;,\n|]+)", t)
+    if m_id:
+        id_fmt = re.sub(r"\s+", "", m_id.group(1))
+        nome_bruto = m_id.group(2)
+        nome_bruto = re.split(r"(?:[;,]\s*)?(?:contato|telefone|phone|tel)\s*[:\-]?", nome_bruto, maxsplit=1, flags=re.IGNORECASE)[0]
+        nome_bruto = re.sub(r"\b\d{8,14}\b", "", nome_bruto).strip(" -|:,;.")
+        if nome_bruto:
+            return f"{id_fmt} {nome_bruto}".strip()
+
+    # Caso não tenha [ID], limpa rótulos comuns e remove contato/telefone
+    t = re.sub(r"^.*?(?:operador|operator|motorista|driver|entregador)\s*[:\-]\s*", "", t, flags=re.IGNORECASE).strip()
+    t = re.split(r"(?:[;,]\s*)?(?:contato|telefone|phone|tel)\s*[:\-]?", t, maxsplit=1, flags=re.IGNORECASE)[0]
+    t = re.sub(r"\b\d{8,14}\b", "", t).strip(" -|:,;.")
     if not t or re.match(r"^(system|sistema|spx|hub|soc|xpt|none|null|n/a|-|--|0)$", t, re.IGNORECASE):
         return ""
     return t
 
 
 def _extrair_responsavel_do_bloco(texto_bloco):
-    """Extrai nome do motorista/operador/app de um texto de evento ou detalhes do SPX."""
+    """Extrai nome (com [ID] quando disponível) do motorista/operador de um texto de evento do SPX."""
     if not texto_bloco:
         return ""
 
-    # 1. Formato padrão do SPX: "operador: [543651]AFONSO SOARES DE CARVALHO"
-    m_op = re.search(r"(?:operador|operator)\s*[:\-]\s*(?:\[\s*\d+\s*\]\s*)?([^\n|;]{3,80})", texto_bloco, re.IGNORECASE)
+    # 1. Formato direto com ID entre colchetes do SPX: "[96032] RANDLER JUNIOR PINHEIRO ARAUJO"
+    m_id = re.search(r"(\[\s*\d{3,10}\s*\])\s*([A-ZÀ-ÿ][^;,\n|]{2,70})", texto_bloco)
+    if m_id:
+        limpo = _limpar_operador_spx(m_id.group(0))
+        if limpo:
+            return limpo
+
+    # 2. Formato padrão do SPX sem ID: "operador: nome"
+    m_op = re.search(r"(?:operador|operator)\s*[:\-]\s*([^;,\n|]{3,80})", texto_bloco, re.IGNORECASE)
     if m_op:
         limpo = _limpar_operador_spx(m_op.group(1))
         if limpo:
             return limpo
 
-    # 2. Formato direto com ID entre colchetes do SPX: "[543651]AFONSO SOARES DE CARVALHO"
-    m_id = re.search(r"\[\s*\d{3,10}\s*\]\s*([A-ZÀ-ÿ][A-ZÀ-ÿa-z0-9\s\.\-]{2,70})", texto_bloco)
-    if m_id:
-        limpo = _limpar_operador_spx(m_id.group(1))
-        if limpo:
-            return limpo
-
     # 3. Outros rótulos comuns (Motorista / Driver / Entregue por / Baixado por)
     padroes = [
-        r"(?:motorista|entregador|driver(?:\s*name)?|respons[áa]vel|entregue\s+(?:por|pelo(?:\s+motorista|\s+entregador)?)|delivered\s*by|baixado\s*por|signed\s*by)\s*[:\-]?\s*(?:\[\s*\d+\s*\]\s*)?([A-ZÀ-ÿa-z][A-ZÀ-ÿa-z0-9\s\.\-\(\)]{2,60})",
+        r"(?:motorista|entregador|driver(?:\s*name)?|respons[áa]vel|entregue\s+(?:por|pelo(?:\s+motorista|\s+entregador)?)|delivered\s*by|baixado\s*por|signed\s*by)\s*[:\-]?\s*([^;,\n|]{3,70})",
     ]
     for padrao in padroes:
         m = re.search(padrao, texto_bloco, re.IGNORECASE)
@@ -380,8 +392,10 @@ def _extrair_info_pedido_spx(page, codigo_rastreio):
         const eventosTimeline = timelineItems.map(item => {
             const tagEl = item.querySelector('.status-tag-icon, .ssc-tag');
             const infoSpans = Array.from(item.querySelectorAll('span.info, .info')).map(s => clean(s.innerText)).filter(Boolean);
-            const operadorSpan = infoSpans.find(t => /(operador|operator|motorista|entregador|driver)\s*:/i.test(t)) || '';
-            const mensagemSpan = infoSpans.find(t => /(mensagem|message)\s*:/i.test(t)) || '';
+            const operadorSpan = infoSpans.find(t => /^(operador|operator)\s*:/i.test(t))
+                || infoSpans.find(t => /^(motorista|entregador|driver)\s*:/i.test(t))
+                || '';
+            const mensagemSpan = infoSpans.find(t => /^(mensagem|message)\s*:/i.test(t)) || '';
             const dataEl = item.querySelector('.history-date');
             return {
                 statusTag: tagEl ? clean(tagEl.innerText) : '',
