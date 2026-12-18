@@ -84,10 +84,13 @@ function chatAutorizado(msg, chatId) {
     }
 
     if (isGroup) {
-        if (GRUPOS_PERMITIDOS.length === 0) return true;
-        return GRUPOS_PERMITIDOS.includes(chatId);
+        if (GRUPOS_PERMITIDOS.length === 0) return false;
+        return GRUPOS_PERMITIDOS.includes(idStr);
     }
-    return ehNumeroTeste(chatId) || ehNumeroTeste(msg.from) || ehNumeroTeste(msg.to);
+    if (meuProprioLid && idStr === meuProprioLid) return true;
+    if (ehNumeroTeste(idStr)) return true;
+    if (!msg.fromMe && ehNumeroTeste(msg.from)) return true;
+    return false;
 }
 
 function ehMidiaImagem(msg) {
@@ -350,6 +353,19 @@ function start(client) {
                 console.log(`🪪 Próprio LID detectado: ${meuProprioLid}`);
             }
         }).catch(() => {});
+
+        // Lista todos os grupos (@g.us) no terminal para facilitar copiar os IDs
+        setTimeout(() => {
+            listarGruposWhatsApp(client).then((grupos) => {
+                if (grupos && grupos.length > 0) {
+                    console.log('\n📋 GRUPOS DO WHATSAPP (copie os IDs @g.us para GRUPOS_PERMITIDOS):');
+                    for (const g of grupos) {
+                        console.log(`   - ${g.nome}  ==>  '${g.id}',`);
+                    }
+                    console.log('');
+                }
+            }).catch(() => {});
+        }, 4000);
     }
 
     client.onAnyMessage(async (msg) => {
@@ -733,9 +749,39 @@ async function buscarContatosWhatsApp(client, termo, limite = 8) {
     return resultados || [];
 }
 
+async function listarGruposWhatsApp(client) {
+    if (!client.page || typeof client.page.evaluate !== 'function') return [];
+    const grupos = await client.page.evaluate(async () => {
+        const out = [];
+        try {
+            if (window.WPP?.chat?.list) {
+                const chats = await window.WPP.chat.list({ onlyGroups: true });
+                for (const ch of (chats || [])) {
+                    const id = ch?.id?._serialized || (ch?.id?.user && ch?.id?.server ? `${ch.id.user}@${ch.id.server}` : '');
+                    if (!id || !id.endsWith('@g.us')) continue;
+                    const nome = String(ch?.name || ch?.formattedTitle || ch?.contact?.name || '(Sem nome)').trim();
+                    out.push({ nome, id });
+                }
+            }
+        } catch (_) {}
+        out.sort((a, b) => a.nome.localeCompare(b.nome));
+        return out;
+    });
+    return grupos || [];
+}
+
 function startExpress(client) {
     app.get('/health', (_req, res) => {
         res.json({ ok: true });
+    });
+
+    app.get('/grupos', async (_req, res) => {
+        try {
+            const grupos = await listarGruposWhatsApp(client);
+            res.json({ success: true, total: grupos.length, grupos });
+        } catch (error) {
+            res.status(500).json({ success: false, error: error.message, grupos: [] });
+        }
     });
 
     app.get('/buscar_contato', async (req, res) => {
