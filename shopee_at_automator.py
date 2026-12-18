@@ -1,8 +1,12 @@
+import json
 import os
+import queue
 import re
 import sys
+import threading
 import time
 from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # Força o print a usar UTF-8 no Windows para suportar emojis
 if sys.stdout and getattr(sys.stdout, "encoding", "").lower() != "utf-8":
@@ -345,6 +349,16 @@ def _extrair_info_pedido_spx(page, codigo_rastreio):
     except Exception:
         pass
 
+    spx_ja_aquecido = "spx.shopee.com.br" in (page.url or "").lower()
+
+    # Se a aba já está aberta em outro orderDetail, passa rapidinho por orderTracking para limpar o DOM anterior do Vue
+    if spx_ja_aquecido and "orderdetail" in (page.url or "").lower() and codigo_rastreio.lower() not in (page.url or "").lower():
+        try:
+            page.goto("https://spx.shopee.com.br/#/orderTracking", wait_until="domcontentloaded")
+            page.wait_for_timeout(300)
+        except Exception:
+            pass
+
     timeline_carregou = False
     for tentativa in range(1, 3):
         try:
@@ -358,16 +372,20 @@ def _extrair_info_pedido_spx(page, codigo_rastreio):
         except Exception as e_nav:
             print(f"[SPX] {codigo_rastreio}: aviso na navegação (tentativa {tentativa}): {e_nav}", file=sys.stderr)
 
-        page.wait_for_timeout(2000)
+        page.wait_for_timeout(500 if (spx_ja_aquecido and tentativa == 1) else 1500)
 
         # Checa se a sessão SPX expirou
         if _sessao_spx_deslogada(page):
             print(f"[SPX] {codigo_rastreio}: sessão deslogada detectada (url={page.url})", file=sys.stderr)
             return {"logado": False, "categoria": "nao_logado", "status_bruto": "", "responsavel": "", "at_atual": "", "detalhe_evento": ""}
 
-        # Aguarda os itens reais da timeline (.timeline-item) carregarem da API do SPX
+        # Aguarda a página exibir o código do pedido atual + itens reais da timeline (.timeline-item)
         try:
-            page.locator(".timeline-item").first.wait_for(state="visible", timeout=22000 if tentativa == 1 else 28000)
+            page.wait_for_function(
+                "(cod) => (document.body && (document.body.innerText || '').includes(cod)) && document.querySelectorAll('.timeline-item').length > 0",
+                arg=codigo_rastreio,
+                timeout=18000 if (spx_ja_aquecido and tentativa == 1) else 25000,
+            )
             timeline_carregou = True
             break
         except Exception:
@@ -383,7 +401,7 @@ def _extrair_info_pedido_spx(page, codigo_rastreio):
                 file=sys.stderr,
             )
 
-    page.wait_for_timeout(1500 if timeline_carregou else 1000)
+    page.wait_for_timeout(700 if timeline_carregou else 1000)
 
     # Re-checa após carregamento (alguns redirecionamentos de SSO acontecem via JS após 2-3s)
     if _sessao_spx_deslogada(page):
@@ -726,12 +744,7 @@ def _criar_at_para_codigos(page, codigos_elegiveis):
     return at_code, aceitos, erros
 
 
-def processar_lote_shopee(entradas):
-    """
-    Processa 1 ou várias entradas (caminhos de imagens ou códigos BR... digitados)
-    em UMA única sessão do Playwright.
-    Retorna: (sucesso_geral: bool, mensagem_formatada_whatsapp: str)
-    """
+def _preparar_itens_entrada(entradas):
     itens_entrada = []
     codigos_vistos = set()
 
@@ -760,117 +773,108 @@ def processar_lote_shopee(entradas):
                 itens_entrada.append({"idx": idx, "codigo": cod_lido, "erro_leitura": None})
 
     codigos_validos = [it["codigo"] for it in itens_entrada if it["codigo"]]
-    if not codigos_validos:
-        linhas_erro = [it["erro_leitura"] for it in itens_entrada if it["erro_leitura"]]
-        return False, "\n".join(linhas_erro) or "❌ Nenhum código de barras `BR...` foi identificado nas imagens."
+    return itens_entrada, codigos_validos
 
-    resultados = {}  # codigo -> dict(msg=..., ok=...)
+
+def _executar_lote_na_pagina(page, codigos_validos):
+    resultados = {}
     elegiveis_at = []
-    origem_elegivel = {}  # codigo -> "Hub_Received" | "Recebido na base"
+    origem_elegivel = {}
 
-    with sync_playwright() as p:
-        try:
-            with sessao_shopee(p, user_data_dir=USER_DATA_DIR, headless_fallback=True) as page:
-                # 1. Consulta o status de cada pacote do lote
-                for codigo in codigos_validos:
-                    info = _extrair_info_pedido_spx(page, codigo)
+    for codigo in codigos_validos:
+        info = _extrair_info_pedido_spx(page, codigo)
 
-                    if not info.get("logado", True):
-                        return False, "🔒 *Sessão da Shopee SPX expirada!* Faça login novamente no perfil do bot (`C:\\PerfilBotShopee`) e tente novamente."
+        if not info.get("logado", True):
+            return None, None, "🔒 *Sessão da Shopee SPX expirada!* Faça login novamente no perfil do bot (`C:\\PerfilBotShopee`) e tente novamente."
 
-                    cat = info["categoria"]
-                    status_bruto = info["status_bruto"]
-                    responsavel = info["responsavel"]
-                    at_atual = info["at_atual"]
+        cat = info["categoria"]
+        status_bruto = info["status_bruto"]
+        responsavel = info["responsavel"]
 
-                    if cat == "nao_encontrado":
-                        resultados[codigo] = {
-                            "ok": False,
-                            "linha": f"⚠️ `{codigo}`\nNão encontrado no SPX. Confira o código.",
-                        }
+        if cat == "nao_encontrado":
+            resultados[codigo] = {
+                "ok": False,
+                "linha": f"⚠️ `{codigo}`\nNão encontrado no SPX. Confira o código.",
+            }
 
-                    elif cat == "status_desconhecido":
-                        resultados[codigo] = {
-                            "ok": False,
-                            "linha": f"⚠️ `{codigo}`\nNão consegui confirmar o status real no SPX (nenhuma ação executada por segurança). Confira no SPX.",
-                        }
+        elif cat == "status_desconhecido":
+            resultados[codigo] = {
+                "ok": False,
+                "linha": f"⚠️ `{codigo}`\nNão consegui confirmar o status real no SPX (nenhuma ação executada por segurança). Confira no SPX.",
+            }
 
-                    elif cat == "delivering":
-                        quem = f"*{responsavel}*" if responsavel else "*(motorista não identificado no SPX)*"
-                        resultados[codigo] = {
-                            "ok": True,
-                            "linha": f"🚚 `{codigo}`\nNo app de {quem}",
-                        }
+        elif cat == "delivering":
+            quem = f"*{responsavel}*" if responsavel else "*(motorista não identificado no SPX)*"
+            resultados[codigo] = {
+                "ok": True,
+                "linha": f"🚚 `{codigo}`\nNo app de {quem}",
+            }
 
-                    elif cat == "delivered":
-                        quem = f"*{responsavel}*" if responsavel else "*(responsável não identificado no SPX)*"
-                        resultados[codigo] = {
-                            "ok": True,
-                            "linha": f"✅ `{codigo}`\nBaixado por {quem}",
-                        }
+        elif cat == "delivered":
+            quem = f"*{responsavel}*" if responsavel else "*(responsável não identificado no SPX)*"
+            resultados[codigo] = {
+                "ok": True,
+                "linha": f"✅ `{codigo}`\nBaixado por {quem}",
+            }
 
-                    elif cat == "intercept_return":
-                        resultados[codigo] = {
-                            "ok": True,
-                            "linha": f"↩️ `{codigo}`\n*Intercept / Return ({status_bruto}):* *DEVOLVER NA BASE!* Não entregar.",
-                        }
+        elif cat == "intercept_return":
+            resultados[codigo] = {
+                "ok": True,
+                "linha": f"↩️ `{codigo}`\n*Intercept / Return ({status_bruto}):* *DEVOLVER NA BASE!* Não entregar.",
+            }
 
-                    elif cat == "excecao":
-                        resultados[codigo] = {
-                            "ok": False,
-                            "linha": f"⛔ `{codigo}`\n*Status em exceção ({status_bruto}):* encaminhar para tratamento manual da base.",
-                        }
+        elif cat == "excecao":
+            resultados[codigo] = {
+                "ok": False,
+                "linha": f"⛔ `{codigo}`\n*Status em exceção ({status_bruto}):* encaminhar para tratamento manual da base.",
+            }
 
-                    elif cat == "hub_received":
-                        elegiveis_at.append(codigo)
-                        origem_elegivel[codigo] = "Hub_Received"
+        elif cat == "hub_received":
+            elegiveis_at.append(codigo)
+            origem_elegivel[codigo] = "Hub_Received"
 
-                    else:
-                        # Qualquer outro status -> Receber na base e depois criar AT
-                        ok_rec, msg_rec = _receber_pacote_na_base(page, codigo)
-                        if ok_rec:
-                            elegiveis_at.append(codigo)
-                            origem_elegivel[codigo] = f"Recebido na base (era: {status_bruto})"
-                        else:
-                            resultados[codigo] = {
-                                "ok": False,
-                                "linha": f"⚠️ `{codigo}`\nStatus *{status_bruto}* — falha ao receber na base: {msg_rec}",
-                            }
+        else:
+            # Qualquer outro status -> Receber na base e depois criar AT
+            ok_rec, msg_rec = _receber_pacote_na_base(page, codigo)
+            if ok_rec:
+                elegiveis_at.append(codigo)
+                origem_elegivel[codigo] = f"Recebido na base (era: {status_bruto})"
+            else:
+                resultados[codigo] = {
+                    "ok": False,
+                    "linha": f"⚠️ `{codigo}`\nStatus *{status_bruto}* — falha ao receber na base: {msg_rec}",
+                }
 
-                # 2. Cria UMA única AT agrupando todos os pacotes elegíveis deste envio
-                at_criada = None
-                aceitos_na_at = set()
-                if elegiveis_at:
-                    at_code, aceitos, erros_at = _criar_at_para_codigos(page, elegiveis_at)
-                    if at_code and aceitos:
-                        at_criada = at_code
-                        aceitos_na_at = set(aceitos)
-                    for codigo in elegiveis_at:
-                        if codigo in aceitos:
-                            if at_code:
-                                resultados[codigo] = {
-                                    "ok": True,
-                                    "na_at": True,
-                                    "linha": at_code,
-                                }
-                            else:
-                                resultados[codigo] = {
-                                    "ok": False,
-                                    "linha": f"⚠️ `{codigo}`\nAdicionado à AT, mas não consegui ler o código da AT na tela. Verifique no SPX.",
-                                }
-                        else:
-                            motivo_err = erros_at.get(codigo, "Recusado pelo SPX.")
-                            resultados[codigo] = {
-                                "ok": False,
-                                "linha": f"⚠️ `{codigo}`\nNão foi possível incluir na AT: {motivo_err}",
-                            }
+    # 2. Cria UMA única AT agrupando todos os pacotes elegíveis deste envio
+    at_criada = None
+    if elegiveis_at:
+        at_code, aceitos, erros_at = _criar_at_para_codigos(page, elegiveis_at)
+        if at_code and aceitos:
+            at_criada = at_code
+        for codigo in elegiveis_at:
+            if codigo in aceitos:
+                if at_code:
+                    resultados[codigo] = {
+                        "ok": True,
+                        "na_at": True,
+                        "linha": at_code,
+                    }
+                else:
+                    resultados[codigo] = {
+                        "ok": False,
+                        "linha": f"⚠️ `{codigo}`\nAdicionado à AT, mas não consegui ler o código da AT na tela. Verifique no SPX.",
+                    }
+            else:
+                motivo_err = erros_at.get(codigo, "Recusado pelo SPX.")
+                resultados[codigo] = {
+                    "ok": False,
+                    "linha": f"⚠️ `{codigo}`\nNão foi possível incluir na AT: {motivo_err}",
+                }
 
-        except Exception as e:
-            return False, f"❌ Erro no robô Shopee AT: {e}"
+    return resultados, at_criada, None
 
-    # 3. Monta a resposta final:
-    # - Se gerou AT, envia SOMENTE o código da AT sozinho (limpo para copiar em 1 toque).
-    # - Se no mesmo álbum houve outros itens (em rota, entregue, devolução, erro), manda os avisos numa 2ª mensagem separada.
+
+def _formatar_resposta_lote(itens_entrada, resultados, at_criada):
     avisos_extras = []
     algum_sucesso = bool(at_criada)
     for it in itens_entrada:
@@ -905,14 +909,234 @@ def processar_lote_shopee(entradas):
     return algum_sucesso, f"{cabecalho}\n{corpo}"
 
 
+def processar_lote_shopee(entradas):
+    """
+    Processa 1 ou várias entradas (caminhos de imagens ou códigos BR... digitados)
+    em UMA única sessão do Playwright.
+    Retorna: (sucesso_geral: bool, mensagem_formatada_whatsapp: str)
+    """
+    itens_entrada, codigos_validos = _preparar_itens_entrada(entradas)
+    if not codigos_validos:
+        linhas_erro = [it["erro_leitura"] for it in itens_entrada if it["erro_leitura"]]
+        return False, "\n".join(linhas_erro) or "❌ Nenhum código de barras `BR...` foi identificado nas imagens."
+
+    with sync_playwright() as p:
+        try:
+            with sessao_shopee(p, user_data_dir=USER_DATA_DIR, headless_fallback=True) as page:
+                resultados, at_criada, erro_sessao = _executar_lote_na_pagina(page, codigos_validos)
+                if erro_sessao:
+                    return False, erro_sessao
+        except Exception as e:
+            return False, f"❌ Erro no robô Shopee AT: {e}"
+
+    return _formatar_resposta_lote(itens_entrada, resultados, at_criada)
+
+
+def iniciar_worker_persistente(porta=3002, idle_segundos=900):
+    """
+    Mantém 1 aba headless ultra-leve da Shopee SPX aquecida na memória (orderTracking),
+    respondendo cada consulta em ~2-4 segundos via HTTP local (127.0.0.1:3002).
+    Fecha o navegador automaticamente após `idle_segundos` sem uso (0 MB em repouso)
+    e reabre sob demanda na próxima solicitação.
+    """
+    job_queue = queue.Queue()
+    estado = {"navegador_ativo": False}
+
+    def _playwright_loop():
+        pw = None
+        ctx_sessao = None
+        page = None
+
+        def _fechar_navegador():
+            nonlocal pw, ctx_sessao, page
+            if ctx_sessao is not None:
+                try:
+                    ctx_sessao.__exit__(None, None, None)
+                except Exception:
+                    pass
+                ctx_sessao = None
+            page = None
+            if pw is not None:
+                try:
+                    pw.stop()
+                except Exception:
+                    pass
+                pw = None
+            if estado["navegador_ativo"]:
+                estado["navegador_ativo"] = False
+                print("[SPX WORKER] 💤 Navegador SPX fechado (modo repouso).", file=sys.stderr, flush=True)
+
+        def _garantir_pagina():
+            nonlocal pw, ctx_sessao, page
+            if page is not None:
+                try:
+                    if not page.is_closed():
+                        return page
+                except Exception:
+                    pass
+                _fechar_navegador()
+
+            print("[SPX WORKER] 🚀 Abrindo sessão headless persistente do SPX...", file=sys.stderr, flush=True)
+            pw = sync_playwright().start()
+            ctx_sessao = sessao_shopee(pw, user_data_dir=USER_DATA_DIR, headless_fallback=True)
+            page = ctx_sessao.__enter__()
+            try:
+                page.set_default_navigation_timeout(45000)
+                page.goto("https://spx.shopee.com.br/#/orderTracking", wait_until="domcontentloaded")
+                page.wait_for_timeout(2000)
+            except Exception as e_warm:
+                print(f"[SPX WORKER] ⚠️ Aviso no pré-aquecimento: {e_warm}", file=sys.stderr, flush=True)
+            estado["navegador_ativo"] = True
+            print(f"[SPX WORKER] ✅ SPX pronto e aquecido! (url={page.url})", file=sys.stderr, flush=True)
+            return page
+
+        # Pré-aquece o SPX logo ao iniciar para que até a 1ª mensagem já seja rápida
+        try:
+            _garantir_pagina()
+        except Exception as e_init:
+            print(f"[SPX WORKER] ⚠️ Falha no pré-aquecimento inicial (tentará novamente no 1º pedido): {e_init}", file=sys.stderr, flush=True)
+            _fechar_navegador()
+
+        while True:
+            try:
+                timeout_q = idle_segundos if estado["navegador_ativo"] else None
+                job = job_queue.get(timeout=timeout_q)
+            except queue.Empty:
+                _fechar_navegador()
+                continue
+
+            if job is None:
+                _fechar_navegador()
+                break
+
+            acao = job.get("acao")
+            if acao == "fechar":
+                _fechar_navegador()
+                job["resultado"] = (True, "Navegador fechado")
+                job["evento"].set()
+                continue
+
+            entradas = job.get("entradas") or []
+            t0 = time.time()
+            try:
+                itens_entrada, codigos_validos = _preparar_itens_entrada(entradas)
+                if not codigos_validos:
+                    linhas_erro = [it["erro_leitura"] for it in itens_entrada if it["erro_leitura"]]
+                    msg_err = "\n".join(linhas_erro) or "❌ Nenhum código de barras `BR...` foi identificado nas imagens."
+                    job["resultado"] = (False, msg_err, round(time.time() - t0, 2))
+                    job["evento"].set()
+                    continue
+
+                # Tenta com a página aquecida; se o navegador morreu no meio, reabre 1x e refaz
+                sucesso_exec = False
+                for tent in range(2):
+                    try:
+                        pg = _garantir_pagina()
+                        resultados, at_criada, erro_sessao = _executar_lote_na_pagina(pg, codigos_validos)
+                        if erro_sessao:
+                            job["resultado"] = (False, erro_sessao, round(time.time() - t0, 2))
+                        else:
+                            ok_f, msg_f = _formatar_resposta_lote(itens_entrada, resultados, at_criada)
+                            job["resultado"] = (ok_f, msg_f, round(time.time() - t0, 2))
+                        sucesso_exec = True
+                        break
+                    except Exception as e_pg:
+                        print(f"[SPX WORKER] ⚠️ Erro na página (tentativa {tent + 1}/2): {e_pg}", file=sys.stderr, flush=True)
+                        _fechar_navegador()
+                        if tent == 1:
+                            job["resultado"] = (False, f"❌ Erro no robô Shopee AT: {e_pg}", round(time.time() - t0, 2))
+
+                if not sucesso_exec and "resultado" not in job:
+                    job["resultado"] = (False, "❌ Falha inesperada no worker Shopee.", round(time.time() - t0, 2))
+            except Exception as e_outer:
+                job["resultado"] = (False, f"❌ Erro no robô Shopee AT: {e_outer}", round(time.time() - t0, 2))
+            finally:
+                job["evento"].set()
+
+    thread_pw = threading.Thread(target=_playwright_loop, daemon=True)
+    thread_pw.start()
+
+    class _WorkerHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def _responder_json(self, status_code, payload):
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path == "/health":
+                self._responder_json(200, {"ok": True, "navegador_ativo": estado["navegador_ativo"]})
+            else:
+                self._responder_json(404, {"error": "not found"})
+
+        def do_POST(self):
+            tam = int(self.headers.get("Content-Length", "0") or 0)
+            raw = self.rfile.read(tam) if tam > 0 else b"{}"
+            try:
+                dados = json.loads(raw.decode("utf-8"))
+            except Exception:
+                dados = {}
+
+            if self.path == "/fechar":
+                ev = threading.Event()
+                job = {"acao": "fechar", "evento": ev}
+                job_queue.put(job)
+                ev.wait(timeout=30)
+                self._responder_json(200, {"ok": True})
+                return
+
+            if self.path == "/processar":
+                entradas = dados.get("entradas") or []
+                ev = threading.Event()
+                job = {"acao": "processar", "entradas": entradas, "evento": ev}
+                job_queue.put(job)
+                if not ev.wait(timeout=180):
+                    self._responder_json(504, {"sucesso": False, "resposta": "❌ Timeout ao consultar SPX."})
+                    return
+                ok_res, msg_res, tempo_s = job.get("resultado", (False, "❌ Sem resposta.", 0.0))
+                self._responder_json(200, {"sucesso": ok_res, "resposta": msg_res, "tempo_s": tempo_s})
+                return
+
+            self._responder_json(404, {"error": "not found"})
+
+    servidor = ThreadingHTTPServer(("127.0.0.1", porta), _WorkerHandler)
+    print(f"[SPX WORKER] ⚡ Servidor local rodando em http://127.0.0.1:{porta} (auto-sleep: {idle_segundos}s)", file=sys.stderr, flush=True)
+    try:
+        servidor.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        job_queue.put(None)
+        servidor.server_close()
+
+
 def gerar_at_shopee(codigo_rastreio):
     """Mantém compatibilidade com botTelegram.py para chamadas de código único."""
     return processar_lote_shopee([codigo_rastreio])
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1:
+    if len(sys.argv) > 1 and sys.argv[1] == "--worker":
+        porta_arg = 3002
+        idle_arg = 900
+        if "--port" in sys.argv:
+            try:
+                porta_arg = int(sys.argv[sys.argv.index("--port") + 1])
+            except Exception:
+                pass
+        if "--idle" in sys.argv:
+            try:
+                idle_arg = int(sys.argv[sys.argv.index("--idle") + 1])
+            except Exception:
+                pass
+        iniciar_worker_persistente(porta=porta_arg, idle_segundos=idle_arg)
+    elif len(sys.argv) > 1:
         sucesso, msg = processar_lote_shopee(sys.argv[1:])
         print(msg)
     else:
-        print("Forneça um ou mais caminhos de imagem (ou códigos BR...) como argumento.")
+        print("Forneça um ou mais caminhos de imagem (ou códigos BR...) como argumento, ou --worker.")

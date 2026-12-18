@@ -1,5 +1,5 @@
 const wppconnect = require('@wppconnect-team/wppconnect');
-const { execFile } = require('child_process');
+const { execFile, spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const express = require('express');
@@ -37,6 +37,47 @@ const REGEX_RESPOSTA_BOT = /^(AT20\d{6}[A-Z0-9]{2,16}$|📦 \*Verificação Shop
 
 const PYTHON_PATH = 'C:\\bots\\venv\\Scripts\\python.exe';
 const SCRIPT_PATH = 'C:\\bots\\shopee_at_automator.py';
+const SHOPEE_WORKER_URL = 'http://127.0.0.1:3002';
+let shopeeWorkerProc = null;
+
+async function iniciarShopeeWorker() {
+    try {
+        const res = await fetch(`${SHOPEE_WORKER_URL}/health`, { signal: AbortSignal.timeout(1500) });
+        if (res.ok) {
+            console.log('⚡ Worker Shopee SPX já está ativo na porta 3002!');
+            return;
+        }
+    } catch (_) {}
+
+    if (shopeeWorkerProc && !shopeeWorkerProc.killed) return;
+    console.log('🚀 Iniciando Worker persistente da Shopee SPX (porta 3002)...');
+    shopeeWorkerProc = spawn(PYTHON_PATH, [SCRIPT_PATH, '--worker', '--port', '3002', '--idle', '900'], {
+        cwd: 'C:\\bots',
+        windowsHide: true,
+    });
+    shopeeWorkerProc.stderr.on('data', (chunk) => {
+        const txt = String(chunk || '').trim();
+        if (txt) console.log(txt);
+    });
+    shopeeWorkerProc.stdout.on('data', (chunk) => {
+        const txt = String(chunk || '').trim();
+        if (txt) console.log('[SPX WORKER]', txt);
+    });
+    shopeeWorkerProc.on('exit', (code) => {
+        console.warn(`⚠️ Worker Shopee SPX encerrado (code=${code}).`);
+        shopeeWorkerProc = null;
+    });
+}
+
+function encerrarShopeeWorker() {
+    if (shopeeWorkerProc && !shopeeWorkerProc.killed) {
+        try { shopeeWorkerProc.kill(); } catch (_) {}
+        shopeeWorkerProc = null;
+    }
+}
+process.on('exit', encerrarShopeeWorker);
+process.on('SIGINT', () => { encerrarShopeeWorker(); process.exit(0); });
+process.on('SIGTERM', () => { encerrarShopeeWorker(); process.exit(0); });
 
 // ==============================================================
 // ESTADO EM MEMÓRIA (ÁLBUNS + FILA SEQUENCIAL)
@@ -200,7 +241,7 @@ async function executarLotePython({ client, chatId, replyToMsgId, mediaMsgs, ext
                 // Salva cópia da última foto para diagnóstico caso precise inspecionar
                 try {
                     fs.writeFileSync(path.join(__dirname, 'debug_ultima_foto.jpg'), bufferImg);
-                } catch (_) {}
+                } catch (_) { }
 
                 console.log(`🖼️ Foto ${i + 1} baixada: ${(bufferImg.length / 1024).toFixed(1)} KB`);
                 arquivosTemp.push(filepath);
@@ -222,43 +263,67 @@ async function executarLotePython({ client, chatId, replyToMsgId, mediaMsgs, ext
 
         console.log(`🚀 Processando lote com ${arquivosTemp.length} foto(s) e ${extraCodes.length} código(s) digitado(s) para ${chatId}...`);
 
-        await new Promise((resolve) => {
-            execFile(
-                PYTHON_PATH,
-                [SCRIPT_PATH, ...argumentos],
-                { maxBuffer: 10 * 1024 * 1024 },
-                async (error, stdout, stderr) => {
-                    for (const fp of arquivosTemp) {
-                        try {
-                            if (fs.existsSync(fp)) fs.unlinkSync(fp);
-                        } catch (_) {}
-                    }
+        let output = '';
+        let usouWorker = false;
 
-                    if (stderr && stderr.trim()) {
-                        console.warn('[PYTHON STDERR]', stderr.trim());
-                    }
+        try {
+            const respWorker = await fetch(`${SHOPEE_WORKER_URL}/processar`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ entradas: argumentos }),
+                signal: AbortSignal.timeout(185000),
+            });
+            if (respWorker.ok) {
+                const dataWorker = await respWorker.json();
+                output = String(dataWorker.resposta || '').trim();
+                usouWorker = true;
+                console.log(`⚡ [SPX WORKER] Concluído em ${dataWorker.tempo_s || '?'}s ->`, output || '(vazio)');
+            }
+        } catch (errWorker) {
+            console.warn(`⚠️ Worker Shopee indisponível (${errWorker.message}), usando execução avulsa...`);
+            iniciarShopeeWorker();
+        }
 
-                    let output = (stdout || '').trim();
-                    console.log('[PYTHON RESPOSTA]', output || '(vazio)');
-                    if (!output && error) {
-                        output = '❌ Erro ao rodar script de AT: ' + error.message;
-                    } else if (!output) {
-                        output = '⚠️ O robô não retornou resultado. Tente novamente.';
+        if (!usouWorker) {
+            await new Promise((resolve) => {
+                execFile(
+                    PYTHON_PATH,
+                    [SCRIPT_PATH, ...argumentos],
+                    { maxBuffer: 10 * 1024 * 1024 },
+                    async (error, stdout, stderr) => {
+                        if (stderr && stderr.trim()) {
+                            console.warn('[PYTHON STDERR]', stderr.trim());
+                        }
+                        output = (stdout || '').trim();
+                        console.log('[PYTHON RESPOSTA]', output || '(vazio)');
+                        if (!output && error) {
+                            output = '❌ Erro ao rodar script de AT: ' + error.message;
+                        }
+                        resolve();
                     }
+                );
+            });
+        }
 
-                    const partes = output.split(/\r?\n---SEPARAR_MSG---\r?\n/).map((p) => p.trim()).filter(Boolean);
-                    for (const parte of partes) {
-                        await responderSegura(client, chatId, parte, replyToMsgId);
-                    }
-                    resolve();
-                }
-            );
-        });
+        for (const fp of arquivosTemp) {
+            try {
+                if (fs.existsSync(fp)) fs.unlinkSync(fp);
+            } catch (_) { }
+        }
+
+        if (!output) {
+            output = '⚠️ O robô não retornou resultado. Tente novamente.';
+        }
+
+        const partes = output.split(/\r?\n---SEPARAR_MSG---\r?\n/).map((p) => p.trim()).filter(Boolean);
+        for (const parte of partes) {
+            await responderSegura(client, chatId, parte, replyToMsgId);
+        }
     } catch (e) {
         for (const fp of arquivosTemp) {
             try {
                 if (fs.existsSync(fp)) fs.unlinkSync(fp);
-            } catch (_) {}
+            } catch (_) { }
         }
         console.error('ERRO INTERNO AO PROCESSAR LOTE:', e);
         await responderSegura(client, chatId, '❌ Erro interno ao processar imagens: ' + e.message, replyToMsgId);
@@ -328,11 +393,12 @@ wppconnect.create({
         try {
             const b64 = String(base64Qr || '').replace(/^data:image\/png;base64,/, '');
             if (b64) fs.writeFileSync(path.join(__dirname, 'qrcode.png'), b64, 'base64');
-        } catch (_) {}
+        } catch (_) { }
     },
 }).then((client) => {
     start(client);
     startExpress(client);
+    iniciarShopeeWorker();
 }).catch((error) => console.log('❌ Falha ao iniciar WppConnect:', error));
 
 function start(client) {
@@ -354,7 +420,7 @@ function start(client) {
                 meuProprioLid = String(lid).trim();
                 console.log(`🪪 Próprio LID detectado: ${meuProprioLid}`);
             }
-        }).catch(() => {});
+        }).catch(() => { });
 
         // Lista todos os grupos (@g.us) no terminal para facilitar copiar os IDs
         setTimeout(() => {
@@ -366,7 +432,7 @@ function start(client) {
                     }
                     console.log('');
                 }
-            }).catch(() => {});
+            }).catch(() => { });
         }, 4000);
     }
 
@@ -489,7 +555,7 @@ async function resolverChatDestino(client, chatIdSolicitado) {
             const wid = extrairIdSerializado(await client.getWid());
             if (wid && wid.includes('@')) return wid;
         }
-    } catch (_) {}
+    } catch (_) { }
     return `${NUMEROS_TESTE_PVD[0]}@c.us`;
 }
 
@@ -519,14 +585,14 @@ async function resolverCandidatosDestino(client, destinoPrincipal) {
                         const s = typeof w === 'string' ? w : (w._serialized || (w.user && w.server ? `${w.user}@${w.server}` : ''));
                         if (s && String(s).includes('@')) out.push(String(s).trim());
                     };
-                    try { if (window.WPP?.conn?.getMyUserLid) pushWid(window.WPP.conn.getMyUserLid()); } catch (_) {}
-                    try { if (window.WPP?.conn?.getMyUserId) pushWid(window.WPP.conn.getMyUserId()); } catch (_) {}
-                    try { if (window.WPP?.conn?.getMyUserWid) pushWid(window.WPP.conn.getMyUserWid()); } catch (_) {}
+                    try { if (window.WPP?.conn?.getMyUserLid) pushWid(window.WPP.conn.getMyUserLid()); } catch (_) { }
+                    try { if (window.WPP?.conn?.getMyUserId) pushWid(window.WPP.conn.getMyUserId()); } catch (_) { }
+                    try { if (window.WPP?.conn?.getMyUserWid) pushWid(window.WPP.conn.getMyUserWid()); } catch (_) { }
                     try {
                         const up = window.WPP?.whatsapp?.UserPrefs;
                         if (up?.getMaybeMeLidUser) pushWid(up.getMaybeMeLidUser());
                         if (up?.getMaybeMePnUser) pushWid(up.getMaybeMePnUser());
-                    } catch (_) {}
+                    } catch (_) { }
                     return [...new Set(out)];
                 });
                 for (const idMeu of (meuInfo || [])) {
@@ -537,7 +603,7 @@ async function resolverCandidatosDestino(client, destinoPrincipal) {
                         variantes.push(idMeu);
                     }
                 }
-            } catch (_) {}
+            } catch (_) { }
         }
         try {
             if (typeof client.getWid === 'function') {
@@ -546,7 +612,7 @@ async function resolverCandidatosDestino(client, destinoPrincipal) {
                     variantes.push(wid);
                 }
             }
-        } catch (_) {}
+        } catch (_) { }
     }
 
     // 2. Para cada variante (com e sem 9º dígito), resolve status e LID oficial no WhatsApp Web
@@ -573,7 +639,7 @@ async function resolverCandidatosDestino(client, destinoPrincipal) {
                                 pushWid(entry.phoneNumber);
                             }
                         }
-                    } catch (_) {}
+                    } catch (_) { }
                     try {
                         if (window.WPP?.contact?.queryWidExists) {
                             const q = await window.WPP.contact.queryWidExists(alvo);
@@ -582,11 +648,11 @@ async function resolverCandidatosDestino(client, destinoPrincipal) {
                                 pushWid(q.wid);
                             }
                         }
-                    } catch (_) {}
+                    } catch (_) { }
                     return [...new Set(out)];
                 }, v);
                 for (const idRes of (lidsEncontrados || [])) add(idRes);
-            } catch (_) {}
+            } catch (_) { }
         }
         add(v);
     }
@@ -672,7 +738,7 @@ async function buscarContatosWhatsApp(client, termo, limite = 8) {
                     registrar(cid, nome, Boolean(c?.name || c?.isMyContact), Boolean(c?.isMe));
                 }
             }
-        } catch (_) {}
+        } catch (_) { }
 
         try {
             if (window.WPP?.chat?.list) {
@@ -683,7 +749,7 @@ async function buscarContatosWhatsApp(client, termo, limite = 8) {
                     registrar(cid, nome, Boolean(ch?.contact?.name || ch?.contact?.isMyContact), Boolean(ch?.isMe || ch?.contact?.isMe));
                 }
             }
-        } catch (_) {}
+        } catch (_) { }
 
         const pontuados = [];
         for (const item of mapa.values()) {
@@ -731,7 +797,7 @@ async function buscarContatosWhatsApp(client, termo, limite = 8) {
                         if (lidSer && lidSer.endsWith('@lid')) chatPreferido = lidSer;
                     }
                 }
-            } catch (_) {}
+            } catch (_) { }
 
             const chaveDedup = tel ? `tel:${tel.slice(-8)}` : `id:${chatPreferido}`;
             if (vistosChave.has(chaveDedup)) continue;
@@ -765,7 +831,7 @@ async function listarGruposWhatsApp(client) {
                     out.push({ nome, id });
                 }
             }
-        } catch (_) {}
+        } catch (_) { }
         out.sort((a, b) => a.nome.localeCompare(b.nome));
         return out;
     });
