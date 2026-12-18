@@ -259,12 +259,50 @@ def _extrair_responsavel_do_bloco(texto_bloco):
     return ""
 
 
+def _eh_status_valido(texto):
+    """Retorna False para valores vazios, mascarados (**** / ******) ou placeholders inválidos."""
+    t = re.sub(r"\s+", " ", str(texto or "").strip())
+    if not t:
+        return False
+    if "*" in t:
+        return False
+    if t.lower() in {"-", "--", "—", "n/a", "none", "null", "nan", "desconhecido", "unknown"}:
+        return False
+    if not re.search(r"[A-Za-zÀ-ÿ]", t):
+        return False
+    return True
+
+
+def _sessao_spx_deslogada(page):
+    """Detecta se o SPX redirecionou para tela de login / sessão expirada."""
+    url_atual = (page.url or "").lower()
+    if any(tok in url_atual for tok in ("login", "signin", "sign-in", "sso.", "accounts.", "/auth")):
+        return True
+    try:
+        tem_form_login = page.evaluate('''() => {
+            const pwd = document.querySelector('input[type="password"]');
+            if (pwd) {
+                const r = pwd.getBoundingClientRect();
+                if (r.width > 0 && r.height > 0) return true;
+            }
+            const txt = (document.body && document.body.innerText || '').toLowerCase();
+            if ((txt.includes('fazer login') || txt.includes('log in') || txt.includes('sign in')) &&
+                (txt.includes('senha') || txt.includes('password') || txt.includes('google'))) {
+                return true;
+            }
+            return false;
+        }''')
+        return bool(tem_form_login)
+    except Exception:
+        return False
+
+
 def _extrair_info_pedido_spx(page, codigo_rastreio):
     """
     Abre os detalhes do pedido no SPX e retorna:
     {
         "logado": bool,
-        "categoria": "delivering" | "delivered" | "intercept_return" | "hub_received" | "excecao" | "outro" | "nao_encontrado",
+        "categoria": "delivering" | "delivered" | "intercept_return" | "hub_received" | "excecao" | "outro" | "status_desconhecido" | "nao_encontrado",
         "status_bruto": str,
         "responsavel": str,
         "at_atual": str,
@@ -279,15 +317,20 @@ def _extrair_info_pedido_spx(page, codigo_rastreio):
     page.wait_for_timeout(2000)
 
     # Checa se a sessão SPX expirou
-    url_atual = (page.url or "").lower()
-    if "login" in url_atual or "signin" in url_atual:
+    if _sessao_spx_deslogada(page):
+        print(f"[SPX] {codigo_rastreio}: sessão deslogada detectada (url={page.url})", file=sys.stderr)
         return {"logado": False, "categoria": "nao_logado", "status_bruto": "", "responsavel": "", "at_atual": "", "detalhe_evento": ""}
 
     try:
-        page.locator(".order-tracking-box").first.wait_for(state="visible", timeout=15000)
+        page.locator(".timeline-wrapper, .timeline-item, .order-tracking-box").first.wait_for(state="visible", timeout=15000)
     except Exception:
         pass
-    page.wait_for_timeout(2500)
+    page.wait_for_timeout(2000)
+
+    # Re-checa após carregamento (alguns redirecionamentos de SSO acontecem via JS após 2-3s)
+    if _sessao_spx_deslogada(page):
+        print(f"[SPX] {codigo_rastreio}: redirecionado para login após carregamento (url={page.url})", file=sys.stderr)
+        return {"logado": False, "categoria": "nao_logado", "status_bruto": "", "responsavel": "", "at_atual": "", "detalhe_evento": ""}
 
     dados_dom = page.evaluate(r'''() => {
         const clean = s => (s || '').replace(/\s+/g, ' ').trim();
@@ -393,7 +436,7 @@ def _extrair_info_pedido_spx(page, codigo_rastreio):
         *header_statuses,
         ultimo_evento.get("textoCompleto", ""),
     ]:
-        if not candidato:
+        if not candidato or not _eh_status_valido(candidato):
             continue
         cat = _classificar_texto_status(candidato)
         if cat:
@@ -402,8 +445,10 @@ def _extrair_info_pedido_spx(page, codigo_rastreio):
             break
 
     if not categoria:
+        # Só aceita campos de STATUS do pedido (NUNCA "Estado", que no SPX em PT-BR é o estado/UF mascarado com ****!)
         for k, v in campos.items():
-            if any(tok in k.lower() for tok in ["status", "estado"]):
+            kl = k.lower().strip()
+            if "status" in kl and "estado" not in kl and _eh_status_valido(v):
                 cat = _classificar_texto_status(v)
                 if cat:
                     categoria = cat
@@ -413,10 +458,25 @@ def _extrair_info_pedido_spx(page, codigo_rastreio):
                     status_bruto = v
 
     if not status_bruto:
-        status_bruto = ultimo_evento.get("statusTag") or (header_statuses[0] if header_statuses else "Desconhecido")
+        for cand_bruto in [ultimo_evento.get("statusTag", ""), *(header_statuses or [])]:
+            if _eh_status_valido(cand_bruto):
+                status_bruto = cand_bruto[:120]
+                break
 
     if not categoria:
-        categoria = "outro"
+        # TRAVA DE SEGURANÇA: nunca classifica como "outro" (que recebe na base!) se não conseguiu ler um status real + timeline
+        if dados_dom.get("hasTimeline") and _eh_status_valido(status_bruto):
+            categoria = "outro"
+        else:
+            categoria = "status_desconhecido"
+            if not status_bruto:
+                status_bruto = "Não identificado"
+
+    print(
+        f"[SPX] {codigo_rastreio} | hasTimeline={dados_dom.get('hasTimeline')} | header={header_statuses[:3]} | "
+        f"ultimoTag='{ultimo_evento.get('statusTag', '')}' | status='{status_bruto}' | cat='{categoria}'",
+        file=sys.stderr,
+    )
 
     # Extrai quem está com o pedido (Delivering) ou quem baixou (Delivered)
     responsavel = ""
@@ -665,6 +725,12 @@ def processar_lote_shopee(entradas):
                         resultados[codigo] = {
                             "ok": False,
                             "linha": f"⚠️ `{codigo}`\nNão encontrado no SPX. Confira o código.",
+                        }
+
+                    elif cat == "status_desconhecido":
+                        resultados[codigo] = {
+                            "ok": False,
+                            "linha": f"⚠️ `{codigo}`\nNão consegui confirmar o status real no SPX (nenhuma ação executada por segurança). Confira no SPX.",
                         }
 
                     elif cat == "delivering":
