@@ -1,10 +1,17 @@
 import unittest
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+import pandas as pd
 
 from acareacoes import (
     calcular_prazo_48h_uteis,
+    classificar_foto_prova,
     eh_ticket_ja_respondido,
+    enviar_resumo_acareacoes_telegram,
     extrair_awbs_da_planilha,
+    extrair_caminhos_data_pic,
     filtrar_itens_novos,
+    montar_legenda_acareacao_html,
     remover_awbs_ausentes_da_planilha,
     sincronizar_linhas_da_planilha,
 )
@@ -117,6 +124,71 @@ class TestAcareacoes(unittest.TestCase):
             ["1111111111111", "REF1", "João", "Fake Delivery", "2026-12-22 09:15:00"],
             ["2222222222222", "REF2", "Maria", "Fake Delivery", "2027-02-05 12:00:00"],
         ])
+
+    def test_extrai_e_classifica_fotos_view_proof(self):
+        data_pic = (
+            "lms/app/re_driver/img/sign/android/20261214/1797295104115501.png,"
+            "lms/app/re_driver/img/delivery/android/20261214/1797295103005263.png,"
+        )
+        caminhos = extrair_caminhos_data_pic(data_pic)
+        self.assertEqual(len(caminhos), 2)
+        self.assertEqual(classificar_foto_prova(caminhos[0]), "Assinatura")
+        self.assertEqual(classificar_foto_prova(caminhos[1]), "Foto da Baixa")
+        self.assertEqual(classificar_foto_prova("https://cf-eu-imile-storage.imile.com/outro.png"), "Comprovante")
+
+    def test_monta_legenda_html_e_envia_album_telegram(self):
+        df = pd.DataFrame([
+            {
+                "AWB": "3320165507496",
+                "Número de Referência": "REF123",
+                "Motorista": "(ITR) JOAO_SILVA - 123",
+                "Subtipo": "Fake Delivery",
+                "Nome": "Maria <Teste> & Cia",
+                "Telefone": "31999999999",
+                "Endereco": "Rua A, 10",
+                "Produto": "Tenis_Esportivo",
+                "Valor": "150.00",
+                "Prazo do Processo": "2026-12-22 14:00:00",
+            },
+            {
+                "AWB": "3320165507499",
+                "Número de Referência": "N/A",
+                "Motorista": "(ITR) PEDRO",
+                "Subtipo": "Fake Delivery",
+                "Nome": "Carlos",
+                "Telefone": "31888888888",
+                "Endereco": "Rua B, 20",
+                "Produto": "Fone",
+                "Valor": "50.00",
+                "Prazo do Processo": "2026-12-22 14:00:00",
+            },
+        ])
+
+        legenda = montar_legenda_acareacao_html(
+            df.iloc[0],
+            fotos=[{"tipo": "Assinatura"}, {"tipo": "Foto da Baixa"}],
+        )
+        self.assertIn("Maria &lt;Teste&gt; &amp; Cia", legenda)
+        self.assertIn("Assinatura + Foto da Baixa", legenda)
+
+        bot_mock = MagicMock()
+        bot_mock.send_media_group.return_value = [SimpleNamespace(message_id=999)]
+
+        fotos_por_awb = {
+            "3320165507496": [
+                {"tipo": "Assinatura", "bytes": b"\x89PNG" + b"0" * 600, "filename": "a.png"},
+                {"tipo": "Foto da Baixa", "bytes": b"\x89PNG" + b"1" * 600, "filename": "b.png"},
+            ],
+        }
+
+        enviar_resumo_acareacoes_telegram(bot_mock, 12345, df, "ITR", fotos_por_awb=fotos_por_awb)
+
+        # 1º AWB tem 2 fotos -> send_media_group + mensagem de botão respondendo ao álbum
+        self.assertEqual(bot_mock.send_media_group.call_count, 1)
+        # send_message chamado para: resumo consolidado + botão do 1º AWB + card/botão do 2º AWB (sem fotos)
+        self.assertEqual(bot_mock.send_message.call_count, 3)
+        # Confirma reply_to_message_id=999 no botão do 1º AWB
+        self.assertEqual(bot_mock.send_message.call_args_list[1].kwargs.get("reply_to_message_id"), 999)
 
 
 if __name__ == "__main__":

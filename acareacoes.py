@@ -1,10 +1,13 @@
 import os
 import sys
+import io
+import html
 import time
 import urllib.parse
 from datetime import datetime, timedelta
 import pandas as pd
 import re
+import requests
 from dotenv import load_dotenv
 
 if sys.stdout and hasattr(sys.stdout, "reconfigure"):
@@ -185,19 +188,370 @@ Acesse o portal do motorista pelo link abaixo e envie o seu comprovante (print o
     return url
 
 
-def enviar_resumo_acareacoes_telegram(bot, chat_id, df_final, sigla):
+def extrair_caminhos_data_pic(data_pic):
+    if not data_pic:
+        return []
+    return [p.strip() for p in str(data_pic).split(",") if p.strip()]
+
+
+def classificar_foto_prova(url_ou_caminho):
+    texto = str(url_ou_caminho or "").lower()
+    if "/sign/" in texto or "sign_" in texto:
+        return "Assinatura"
+    if "/delivery/" in texto or "delivery_" in texto or "/pod/" in texto:
+        return "Foto da Baixa"
+    return "Comprovante"
+
+
+def montar_legenda_acareacao_html(row, fotos=None):
+    awb = str(row.get('AWB', '')).strip()
+    num_ref = str(row.get('Número de Referência', '')).strip()
+    ref_texto = num_ref if (num_ref and num_ref.lower() not in ['nan', 'none', 'n/a', '-']) else "N/A"
+    mot_completo = str(row.get('Motorista', 'N/A')).strip()
+    nome_limpo = re.sub(r'\(.*?\)', '', mot_completo).split('-')[0].strip() or mot_completo
+    cliente = str(row.get('Nome', 'N/A')).strip()
+    produto = str(row.get('Produto', 'N/A')).strip()
+    if len(produto) > 120:
+        produto = produto[:117] + "..."
+    valor = str(row.get('Valor', '0.00')).strip()
+    prazo = formatar_prazo_acareacao(row.get('Prazo do Processo', ''))
+
+    linhas = [
+        f"📦 <b>AWB:</b> <code>{html.escape(awb)}</code>",
+        f"📄 <b>Ref:</b> <code>{html.escape(ref_texto)}</code>",
+        f"👤 <b>Motorista:</b> {html.escape(nome_limpo)}",
+        f"🙋 <b>Cliente:</b> {html.escape(cliente)}",
+        f"🏷️ <b>Produto:</b> {html.escape(produto)}",
+        f"💰 <b>Valor:</b> R$ {html.escape(valor)}",
+        f"⏰ <b>Prazo:</b> {html.escape(prazo)}",
+    ]
+
+    if fotos:
+        tipos_unicos = []
+        for f in fotos:
+            t = f.get("tipo", "Comprovante")
+            if t not in tipos_unicos:
+                tipos_unicos.append(t)
+        linhas.append(f"📸 <b>Comprovantes:</b> {html.escape(' + '.join(tipos_unicos))}")
+
+    legenda = "\n".join(linhas)
+    if len(legenda) > 1000:
+        legenda = legenda[:997] + "..."
+    return legenda
+
+
+def _extrair_chave_url_imagem(url):
+    return str(url or "").split("?", 1)[0].strip()
+
+
+def _baixar_bytes_imagem(url, page=None):
+    if not url or not str(url).startswith("http"):
+        return None
+    try:
+        resp = requests.get(url, timeout=15)
+        if resp.status_code == 200 and resp.content and len(resp.content) > 500:
+            inicio = resp.content[:64].lstrip().lower()
+            if not inicio.startswith(b"<html") and not inicio.startswith(b"<!doctype") and not inicio.startswith(b"<?xml"):
+                return resp.content
+    except Exception:
+        pass
+    if page is not None:
+        try:
+            resp = page.request.get(url, timeout=15000)
+            if resp.ok:
+                data = resp.body()
+                if data and len(data) > 500:
+                    inicio = data[:64].lstrip().lower()
+                    if not inicio.startswith(b"<html") and not inicio.startswith(b"<!doctype") and not inicio.startswith(b"<?xml"):
+                        return data
+        except Exception:
+            pass
+    return None
+
+
+def capturar_fotos_baixa(page, target_f, codigo):
+    """
+    Clica em '【View Proof】' (.viewPic) na tela de rastreamento da iMile,
+    captura a assinatura e clica na seta direita (ImileIcon) para capturar a foto da baixa.
+    Retorna lista de dicts: [{'tipo': ..., 'bytes': ..., 'filename': ...}]
+    """
+    fotos_baixadas = []
+    if not page:
+        return fotos_baixadas
+
+    def _contextos():
+        ctxs = []
+        if target_f is not None:
+            ctxs.append(target_f)
+        ctxs.append(page)
+        for fr in page.frames:
+            if fr not in ctxs:
+                ctxs.append(fr)
+        return ctxs
+
+    def _localizar_view_pic():
+        melhor = None
+        melhor_score = -1
+        for ctx in _contextos():
+            try:
+                loc = ctx.locator(".viewPic")
+                qtd = loc.count()
+                for idx in range(qtd):
+                    el = loc.nth(idx)
+                    try:
+                        if not el.is_visible(timeout=400):
+                            continue
+                    except Exception:
+                        continue
+                    data_pic = (el.get_attribute("data-pic") or "").strip()
+                    dp_low = data_pic.lower()
+                    score = 1
+                    if "/delivery/" in dp_low:
+                        score += 4
+                    if "/sign/" in dp_low:
+                        score += 3
+                    if score > melhor_score:
+                        melhor_score = score
+                        melhor = (ctx, el, data_pic)
+            except Exception:
+                continue
+        if melhor is not None:
+            return melhor
+
+        # Fallback por texto visível caso a classe mude
+        for ctx in _contextos():
+            try:
+                el = ctx.locator(':text-matches("View Proof|Ver Comprovante", "i")').first
+                if el.is_visible(timeout=500):
+                    data_pic = (el.get_attribute("data-pic") or "").strip()
+                    return (ctx, el, data_pic)
+            except Exception:
+                continue
+        return None
+
+    def _coletar_urls_modal(caminhos_esperados):
+        nomes_esperados = [os.path.basename(c).lower() for c in caminhos_esperados if c]
+        urls = []
+        for ctx in _contextos():
+            try:
+                encontradas = ctx.evaluate(
+                    """(nomesEsperados) => {
+                        const out = [];
+                        const imgs = Array.from(document.querySelectorAll('img[src]'));
+                        for (const img of imgs) {
+                            const src = (img.getAttribute('src') || img.src || '').trim();
+                            if (!src || !src.startsWith('http')) continue;
+                            const low = src.toLowerCase();
+                            const matchNome = nomesEsperados.some(n => n && low.includes(n));
+                            const matchStorage = low.includes('imile-storage') || low.includes('/re_driver/img/');
+                            if (matchNome || matchStorage) {
+                                const rect = img.getBoundingClientRect();
+                                const visivel = rect.width > 20 && rect.height > 20;
+                                out.push({ src, visivel });
+                            }
+                        }
+                        return out;
+                    }""",
+                    nomes_esperados,
+                )
+                for item in (encontradas or []):
+                    src = item.get("src", "")
+                    if src:
+                        urls.append((src, bool(item.get("visivel"))))
+            except Exception:
+                continue
+        # Prioriza imagens visíveis primeiro, preservando ordem
+        urls.sort(key=lambda x: (0 if x[1] else 1))
+        return [u[0] for u in urls]
+
+    def _clicar_seta_direita():
+        for ctx in _contextos():
+            try:
+                # Seletor exato da seta direita do visualizador iMile (ImileIcon)
+                setas = ctx.locator('svg:has(path[d^="M407.33"])')
+                qtd = setas.count()
+                for idx in range(qtd - 1, -1, -1):
+                    seta = setas.nth(idx)
+                    try:
+                        if not seta.is_visible(timeout=300):
+                            continue
+                    except Exception:
+                        continue
+                    try:
+                        seta.click(force=True, timeout=2000)
+                        return True
+                    except Exception:
+                        try:
+                            seta.locator("..").click(force=True, timeout=2000)
+                            return True
+                        except Exception:
+                            pass
+            except Exception:
+                continue
+
+        for ctx in _contextos():
+            for sel in [
+                '.ant-image-preview-switch-right',
+                '[class*="preview-switch-right"]',
+                '[class*="switch-right"]',
+                '[class*="next-btn"]',
+                '[aria-label*="next" i]',
+                '[aria-label*="right" i]',
+            ]:
+                try:
+                    btn = ctx.locator(sel).last
+                    if btn.is_visible(timeout=400):
+                        btn.click(force=True, timeout=2000)
+                        return True
+                except Exception:
+                    continue
+
+        try:
+            page.keyboard.press("ArrowRight")
+            return True
+        except Exception:
+            return False
+
+    def _fechar_modal():
+        try:
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(350)
+        except Exception:
+            pass
+
+        # Se ainda houver imagem de comprovante visível no modal, tenta botão de fechar
+        for ctx in _contextos():
+            for sel in [
+                '.ant-image-preview-close',
+                '[class*="preview-close"]',
+                '[class*="Modal-close"]',
+                '[class*="modal-close"]',
+                'button[aria-label*="close" i]',
+                '[aria-label*="close" i]',
+            ]:
+                try:
+                    btn = ctx.locator(sel).last
+                    if btn.is_visible(timeout=300):
+                        btn.click(force=True, timeout=1500)
+                        page.wait_for_timeout(300)
+                        return
+                except Exception:
+                    continue
+
+        # Último recurso: clique fora (canto superior esquerdo) se o modal ainda estiver aberto
+        try:
+            ainda_aberto = _coletar_urls_modal([])
+            if ainda_aberto:
+                page.mouse.click(15, 15)
+                page.wait_for_timeout(300)
+        except Exception:
+            pass
+
+    try:
+        encontrado = _localizar_view_pic()
+        if not encontrado and target_f is not None:
+            # Tenta clicar na aba de rastreamento caso .viewPic só renderize nela
+            try:
+                aba_track = target_f.get_by_role(
+                    "tab",
+                    name=re.compile(r"TRACK|TRAJECTORY|RASTRE|LOGIST", re.IGNORECASE),
+                ).first
+                if aba_track.is_visible(timeout=600):
+                    aba_track.click(force=True)
+                    page.wait_for_timeout(1000)
+                    encontrado = _localizar_view_pic()
+            except Exception:
+                pass
+
+        if not encontrado:
+            return fotos_baixadas
+
+        _, el_view_pic, data_pic = encontrado
+        caminhos_esperados = extrair_caminhos_data_pic(data_pic)
+        qtd_alvo = min(5, max(2, len(caminhos_esperados))) if caminhos_esperados else 2
+        if len(caminhos_esperados) == 1:
+            qtd_alvo = 1
+
+        try:
+            el_view_pic.scroll_into_view_if_needed(timeout=2000)
+        except Exception:
+            pass
+        el_view_pic.click(force=True, timeout=3000)
+
+        urls_por_chave = {}
+        # Aguarda primeira foto carregar no visualizador (até 4.5s)
+        for _ in range(9):
+            page.wait_for_timeout(500)
+            for u in _coletar_urls_modal(caminhos_esperados):
+                chave = _extrair_chave_url_imagem(u)
+                if chave and chave not in urls_por_chave:
+                    urls_por_chave[chave] = u
+            if urls_por_chave:
+                break
+
+        # Avança na seta direita para pegar as demais fotos (ex: foto da baixa)
+        tentativas_seta = 0
+        while len(urls_por_chave) < qtd_alvo and tentativas_seta < qtd_alvo:
+            tentativas_seta += 1
+            antes = len(urls_por_chave)
+            clicou = _clicar_seta_direita()
+            if not clicou:
+                break
+            for _ in range(6):
+                page.wait_for_timeout(450)
+                for u in _coletar_urls_modal(caminhos_esperados):
+                    chave = _extrair_chave_url_imagem(u)
+                    if chave and chave not in urls_por_chave:
+                        urls_por_chave[chave] = u
+                if len(urls_por_chave) > antes:
+                    break
+            if len(urls_por_chave) == antes:
+                break
+
+        _fechar_modal()
+
+        # Ordena: Assinatura primeiro, Foto da Baixa depois, demais em seguida
+        ordem_tipo = {"Assinatura": 0, "Foto da Baixa": 1, "Comprovante": 2}
+        lista_urls = list(urls_por_chave.values())
+        lista_urls.sort(key=lambda u: ordem_tipo.get(classificar_foto_prova(u), 2))
+
+        for idx, url in enumerate(lista_urls, start=1):
+            conteudo = _baixar_bytes_imagem(url, page=page)
+            if conteudo:
+                tipo = classificar_foto_prova(url)
+                ext = "jpg" if ".jpg" in url.lower() or ".jpeg" in url.lower() else "png"
+                slug = "assinatura" if tipo == "Assinatura" else ("baixa" if tipo == "Foto da Baixa" else f"prova_{idx}")
+                fotos_baixadas.append({
+                    "tipo": tipo,
+                    "bytes": conteudo,
+                    "filename": f"{codigo}_{slug}.{ext}",
+                })
+
+        if fotos_baixadas:
+            print(f"[Proof] {codigo}: {len(fotos_baixadas)} foto(s) capturada(s) ({', '.join(f['tipo'] for f in fotos_baixadas)})")
+    except Exception as e:
+        print(f"[Proof] Aviso ao capturar fotos de baixa para {codigo}: {e}")
+        try:
+            _fechar_modal()
+        except Exception:
+            pass
+
+    return fotos_baixadas
+
+
+def enviar_resumo_acareacoes_telegram(bot, chat_id, df_final, sigla, fotos_por_awb=None):
     if not bot or not chat_id or df_final is None or df_final.empty:
         return
 
     contagem_motoristas = df_final['Motorista'].value_counts()
     msg_resumo = f"🚚 *MOTORISTAS COM ACAREAÇÕES - {sigla}*\n\n"
-    botoes_wpp = []
 
     try:
-        from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
+        from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton, InputMediaPhoto
     except Exception:
         InlineKeyboardMarkup = None
         InlineKeyboardButton = None
+        InputMediaPhoto = None
 
     for mot_completo, qtd in contagem_motoristas.items():
         nome_limpo = re.sub(r'\(.*?\)', '', str(mot_completo)).strip()
@@ -208,41 +562,82 @@ def enviar_resumo_acareacoes_telegram(bot, chat_id, df_final, sigla):
 
         msg_resumo += f"👤 {primeiro_nome}: {qtd} pacote(s)\n"
 
-        if InlineKeyboardButton is not None:
-            df_mot_rows = df_final[df_final['Motorista'] == mot_completo]
-            for _, r_pac in df_mot_rows.iterrows():
-                awb_pac = str(r_pac.get('AWB', '')).strip()
-                url_wpp = gerar_url_whatsapp_acareacao(r_pac, sigla)
-                botoes_wpp.append(
-                    InlineKeyboardButton(
-                        text=f"📲 Whats {primeiro_nome} — {awb_pac}",
-                        url=url_wpp
-                    )
-                )
-
     msg_resumo += f"\n📦 *Total: {len(df_final)} acareação(ões)*"
-    if botoes_wpp:
-        msg_resumo += "\n\n👇 *Clique abaixo para enviar a mensagem pronta no WhatsApp:*"
+    bot.send_message(chat_id, msg_resumo, parse_mode="Markdown")
 
-    # O limite do Telegram para reply_markup é ~10 KB (10240 bytes) por mensagem.
-    # Como cada URL tem ~1.9 KB, enviamos em lotes de até 4 botões por mensagem (~7.6 KB).
-    TAMANHO_LOTE = 4
-    if InlineKeyboardMarkup is not None and botoes_wpp:
-        lotes = [botoes_wpp[i:i + TAMANHO_LOTE] for i in range(0, len(botoes_wpp), TAMANHO_LOTE)]
-        total_lotes = len(lotes)
-        for idx, lote in enumerate(lotes):
-            markup = InlineKeyboardMarkup(row_width=1)
-            for btn in lote:
-                markup.add(btn)
-            texto_envio = msg_resumo if idx == 0 else f"📲 *Botões WhatsApp - {sigla} ({idx + 1}/{total_lotes}):*"
+    fotos_mapa = fotos_por_awb or {}
+
+    for _, r_pac in df_final.iterrows():
+        awb_pac = str(r_pac.get('AWB', '')).strip()
+        awb_norm = normalizar_codigo(awb_pac)
+        mot_completo = str(r_pac.get('Motorista', 'MOTORISTA'))
+        nome_limpo = re.sub(r'\(.*?\)', '', mot_completo).strip().split('-')[0].strip()
+        primeiro_nome = nome_limpo.split(' ')[0].strip().upper() or "MOTORISTA"
+        if primeiro_nome == "-":
+            primeiro_nome = "MOTORISTA"
+
+        markup_unico = None
+        if InlineKeyboardMarkup is not None and InlineKeyboardButton is not None:
+            url_wpp = gerar_url_whatsapp_acareacao(r_pac, sigla)
+            markup_unico = InlineKeyboardMarkup(row_width=1)
+            markup_unico.add(
+                InlineKeyboardButton(
+                    text=f"📲 Whats {primeiro_nome} — {awb_pac}",
+                    url=url_wpp
+                )
+            )
+
+        fotos = fotos_mapa.get(awb_norm) or []
+        legenda_html = montar_legenda_acareacao_html(r_pac, fotos=fotos)
+
+        try:
+            if len(fotos) >= 2 and InputMediaPhoto is not None:
+                media = []
+                for idx_f, foto in enumerate(fotos[:10]):
+                    bio = io.BytesIO(foto["bytes"])
+                    bio.name = foto.get("filename", f"{awb_pac}_{idx_f + 1}.png")
+                    if idx_f == 0:
+                        media.append(InputMediaPhoto(bio, caption=legenda_html, parse_mode="HTML"))
+                    else:
+                        media.append(InputMediaPhoto(bio))
+                msgs_album = bot.send_media_group(chat_id, media)
+                reply_id = msgs_album[0].message_id if msgs_album else None
+                if markup_unico is not None:
+                    bot.send_message(
+                        chat_id,
+                        f"👇 Cobrar <b>{html.escape(primeiro_nome)}</b> (<code>{html.escape(awb_pac)}</code>):",
+                        parse_mode="HTML",
+                        reply_markup=markup_unico,
+                        reply_to_message_id=reply_id,
+                    )
+            elif len(fotos) == 1:
+                bio = io.BytesIO(fotos[0]["bytes"])
+                bio.name = fotos[0].get("filename", f"{awb_pac}.png")
+                bot.send_photo(
+                    chat_id,
+                    bio,
+                    caption=legenda_html,
+                    parse_mode="HTML",
+                    reply_markup=markup_unico,
+                )
+            else:
+                bot.send_message(
+                    chat_id,
+                    legenda_html + "\n⚠️ <i>Foto da baixa/assinatura não disponível na iMile</i>",
+                    parse_mode="HTML",
+                    reply_markup=markup_unico,
+                )
+        except Exception as e:
+            print(f"[{sigla}] Erro ao enviar mídia da acareação {awb_pac} no Telegram: {e}")
             try:
-                bot.send_message(chat_id, texto_envio, parse_mode="Markdown", reply_markup=markup)
-            except Exception as e:
-                print(f"[{sigla}] Erro ao enviar lote {idx + 1} de botões WhatsApp: {e}")
-                if idx == 0:
-                    bot.send_message(chat_id, msg_resumo, parse_mode="Markdown")
-    else:
-        bot.send_message(chat_id, msg_resumo, parse_mode="Markdown")
+                bot.send_message(
+                    chat_id,
+                    legenda_html,
+                    parse_mode="HTML",
+                    reply_markup=markup_unico,
+                )
+            except Exception as e2:
+                print(f"[{sigla}] Erro no fallback de mensagem da acareação {awb_pac}: {e2}")
 
 
 def extrair_awbs_da_planilha(valores):
@@ -776,6 +1171,7 @@ def rodar_automacao_acareacao(sigla, usuario, senha, bot=None, chat_id=None, mod
             page.goto("https://ds.imile.com/#/DSOperation/WaybillManagement/dsTrackQuery", wait_until="domcontentloaded")
             
             dados_finais_excel = []
+            fotos_por_awb = {}
 
             for item in codigos_finais:
                 codigo = item['codigo']
@@ -952,6 +1348,11 @@ def rodar_automacao_acareacao(sigla, usuario, senha, bot=None, chat_id=None, mod
                         }''')
                     except: motorista = "N/A"
 
+                    # 5. CAPTURAR FOTOS DE COMPROVANTE (ASSINATURA + FOTO DA BAIXA VIA VIEW PROOF)
+                    fotos_baixa = capturar_fotos_baixa(page, target_f, codigo)
+                    if fotos_baixa:
+                        fotos_por_awb[normalizar_codigo(codigo)] = fotos_baixa
+
                     endereco_completo = f"{dados_cli['end']}, {dados_cli['bairro']}, {dados_cli['cidade']}".replace(", N/A", "").replace("N/A, ", "")
 
                     dados_finais_excel.append({
@@ -993,7 +1394,7 @@ def rodar_automacao_acareacao(sigla, usuario, senha, bot=None, chat_id=None, mod
                 # MENSAGEM COM O RESUMO DOS MOTORISTAS (LIMPO) + BOTÕES WHATSAPP
                 # ==========================================
                 if bot and chat_id:
-                    enviar_resumo_acareacoes_telegram(bot, chat_id, df_final, sigla)
+                    enviar_resumo_acareacoes_telegram(bot, chat_id, df_final, sigla, fotos_por_awb=fotos_por_awb)
                 
                 return nome_arquivo
             else:
