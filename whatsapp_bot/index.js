@@ -11,13 +11,15 @@ app.use(express.json({ limit: '25mb' }));
 // ==============================================================
 // true  = MODO TESTE: responde APENAS no seu privado (ignora todos os grupos!)
 // false = MODO PRODUÇÃO: responde nos GRUPOS_PERMITIDOS (e nos números de teste)
-const MODO_TESTE_PVD = true;
+const MODO_TESTE_PVD = false;
 
 // Seu número no formato 55+DDD+Número (com e sem o 9º dígito para garantir compatibilidade)
 const NUMEROS_TESTE_PVD = ['5531971463005', '553171463005'];
 
-// Quando liberar para os grupos, adicione os IDs '@g.us' aqui e mude MODO_TESTE_PVD para false
+// Grupos liberados para o robô de AT (os demais ficam comentados até liberar)
 const GRUPOS_PERMITIDOS = [
+    '120363431581631440@g.us',
+    // '120363425671219925@g.us',
     // '120363142128658382@g.us',
 ];
 
