@@ -53,7 +53,7 @@ async function iniciarShopeeWorker() {
     console.log('🚀 Iniciando Worker persistente da Shopee SPX (porta 3002)...');
     shopeeWorkerProc = spawn(PYTHON_PATH, [SCRIPT_PATH, '--worker', '--port', '3002', '--idle', '900'], {
         cwd: 'C:\\bots',
-        windowsHide: true,
+        windowsHide: false,
     });
     shopeeWorkerProc.stderr.on('data', (chunk) => {
         const txt = String(chunk || '').trim();

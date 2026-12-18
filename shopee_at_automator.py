@@ -21,6 +21,8 @@ from playwright.sync_api import sync_playwright
 from imile_utils import sessao_shopee
 
 USER_DATA_DIR = r"C:\PerfilBotShopee"
+# False = janela visível para acompanhar o robô | True = invisível (headless)
+MODO_HEADLESS_SHOPEE = False
 
 # ==============================================================
 # EXCEÇÕES DE STATUS (adicione aqui os status que NÃO devem ser
@@ -922,7 +924,7 @@ def processar_lote_shopee(entradas):
 
     with sync_playwright() as p:
         try:
-            with sessao_shopee(p, user_data_dir=USER_DATA_DIR, headless_fallback=True) as page:
+            with sessao_shopee(p, user_data_dir=USER_DATA_DIR, headless_fallback=MODO_HEADLESS_SHOPEE) as page:
                 resultados, at_criada, erro_sessao = _executar_lote_na_pagina(page, codigos_validos)
                 if erro_sessao:
                     return False, erro_sessao
@@ -976,9 +978,10 @@ def iniciar_worker_persistente(porta=3002, idle_segundos=900):
                     pass
                 _fechar_navegador()
 
-            print("[SPX WORKER] 🚀 Abrindo sessão headless persistente do SPX...", file=sys.stderr, flush=True)
+            modo_txt = "headless (invisível)" if MODO_HEADLESS_SHOPEE else "visível"
+            print(f"[SPX WORKER] 🚀 Abrindo sessão {modo_txt} persistente do SPX...", file=sys.stderr, flush=True)
             pw = sync_playwright().start()
-            ctx_sessao = sessao_shopee(pw, user_data_dir=USER_DATA_DIR, headless_fallback=True)
+            ctx_sessao = sessao_shopee(pw, user_data_dir=USER_DATA_DIR, headless_fallback=MODO_HEADLESS_SHOPEE)
             page = ctx_sessao.__enter__()
             try:
                 page.set_default_navigation_timeout(45000)
