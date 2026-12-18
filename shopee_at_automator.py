@@ -347,7 +347,7 @@ def _extrair_info_pedido_spx(page, codigo_rastreio):
         f"?originUrl=%2ForderTracking&module=am_hubDeliveryManagement&stationType=AM_HUB"
     )
     try:
-        page.set_default_navigation_timeout(45000)
+        page.set_default_navigation_timeout(60000)
     except Exception:
         pass
 
@@ -382,11 +382,12 @@ def _extrair_info_pedido_spx(page, codigo_rastreio):
             return {"logado": False, "categoria": "nao_logado", "status_bruto": "", "responsavel": "", "at_atual": "", "detalhe_evento": ""}
 
         # Aguarda a página exibir o código do pedido atual + itens reais da timeline (.timeline-item)
+        # (Retorna instantaneamente assim que carregar; timeout alto só evita erro quando o SPX estiver lento)
         try:
             page.wait_for_function(
                 "(cod) => (document.body && (document.body.innerText || '').includes(cod)) && document.querySelectorAll('.timeline-item').length > 0",
                 arg=codigo_rastreio,
-                timeout=18000 if (spx_ja_aquecido and tentativa == 1) else 25000,
+                timeout=35000 if tentativa == 1 else 45000,
             )
             timeline_carregou = True
             break
@@ -615,11 +616,10 @@ def _receber_pacote_na_base(page, codigo_rastreio):
     for url_rec in urls_recebimento:
         try:
             page.goto(url_rec, wait_until="domcontentloaded")
-            page.wait_for_timeout(2000)
             cand = page.locator(seletor_input).first
-            if cand.count() > 0 and cand.is_visible(timeout=5000):
-                input_rec = cand
-                break
+            cand.wait_for(state="visible", timeout=25000)
+            input_rec = cand
+            break
         except Exception:
             continue
 
@@ -628,7 +628,7 @@ def _receber_pacote_na_base(page, codigo_rastreio):
 
     input_rec.fill(codigo_rastreio)
     input_rec.press("Enter")
-    page.wait_for_timeout(3000)
+    page.wait_for_timeout(4000)
 
     try:
         toast = page.locator(".ssc-toast, .el-message, .ssc-message").filter(
@@ -656,14 +656,14 @@ def _criar_at_para_codigos(page, codigos_elegiveis):
     page.goto("https://spx.shopee.com.br/#/delivery-assignment/list", wait_until="domcontentloaded")
 
     btn_criar_at = page.locator("button", has_text=re.compile(r"Criar tarefa de atribuição|Create Assignment Task", re.IGNORECASE)).first
-    btn_criar_at.wait_for(state="visible", timeout=20000)
+    btn_criar_at.wait_for(state="visible", timeout=40000)
     btn_criar_at.click()
-    page.wait_for_timeout(1200)
+    page.wait_for_timeout(1500)
 
     btn_enviar = page.locator("button.ssc-react-button-primary, button.ssc-btn-type-primary").filter(
         has_text=re.compile(r"Enviar|Submit|Confirmar", re.IGNORECASE)
     ).last
-    btn_enviar.wait_for(state="visible", timeout=10000)
+    btn_enviar.wait_for(state="visible", timeout=20000)
     btn_enviar.click(force=True)
 
     input_new_order = page.locator(
@@ -671,30 +671,38 @@ def _criar_at_para_codigos(page, codigos_elegiveis):
         "input[placeholder*='SPX TN' i], "
         "input[placeholder*='escaneie' i]"
     ).first
-    input_new_order.wait_for(state="visible", timeout=15000)
+    input_new_order.wait_for(state="visible", timeout=35000)
 
     for codigo in codigos_elegiveis:
         try:
             input_new_order.fill("")
             input_new_order.fill(codigo)
             input_new_order.press("Enter")
-            page.wait_for_timeout(2500)
 
             erro_toast = ""
-            try:
-                toast = page.locator(".ssc-toast, .el-message, .ssc-message").filter(
-                    has_text=re.compile(r"erro|fail|já|already|cannot|não pode|nao pode|vinculado|invalid", re.IGNORECASE)
-                ).first
-                if toast.count() > 0 and toast.is_visible(timeout=800):
-                    erro_toast = toast.inner_text().strip()
-            except Exception:
-                pass
-
             esta_na_tabela = False
-            for seletor in ("td", "tr", "div.cell"):
-                if page.locator(f"{seletor}:has-text('{codigo}')").count() > 0:
-                    esta_na_tabela = True
+            # Aguarda até 12s o pacote aparecer na tabela ou surgir toast de erro (sai logo que responder)
+            for _ in range(24):
+                page.wait_for_timeout(500)
+                for seletor in ("td", "tr", "div.cell"):
+                    try:
+                        if page.locator(f"{seletor}:has-text('{codigo}')").count() > 0:
+                            esta_na_tabela = True
+                            break
+                    except Exception:
+                        pass
+                if esta_na_tabela:
                     break
+                try:
+                    toast = page.locator(".ssc-toast, .el-message, .ssc-message").filter(
+                        has_text=re.compile(r"erro|fail|já|already|cannot|não pode|nao pode|vinculado|invalid", re.IGNORECASE)
+                    ).first
+                    if toast.count() > 0 and toast.is_visible(timeout=200):
+                        erro_toast = toast.inner_text().strip()
+                        if erro_toast:
+                            break
+                except Exception:
+                    pass
 
             if esta_na_tabela:
                 aceitos.add(codigo)
@@ -984,9 +992,9 @@ def iniciar_worker_persistente(porta=3002, idle_segundos=900):
             ctx_sessao = sessao_shopee(pw, user_data_dir=USER_DATA_DIR, headless_fallback=MODO_HEADLESS_SHOPEE)
             page = ctx_sessao.__enter__()
             try:
-                page.set_default_navigation_timeout(45000)
+                page.set_default_navigation_timeout(60000)
                 page.goto("https://spx.shopee.com.br/#/orderTracking", wait_until="domcontentloaded")
-                page.wait_for_timeout(2000)
+                page.wait_for_timeout(3000)
             except Exception as e_warm:
                 print(f"[SPX WORKER] ⚠️ Aviso no pré-aquecimento: {e_warm}", file=sys.stderr, flush=True)
             estado["navegador_ativo"] = True
@@ -1098,7 +1106,7 @@ def iniciar_worker_persistente(porta=3002, idle_segundos=900):
                 ev = threading.Event()
                 job = {"acao": "processar", "entradas": entradas, "evento": ev}
                 job_queue.put(job)
-                if not ev.wait(timeout=180):
+                if not ev.wait(timeout=300):
                     self._responder_json(504, {"sucesso": False, "resposta": "❌ Timeout ao consultar SPX."})
                     return
                 ok_res, msg_res, tempo_s = job.get("resultado", (False, "❌ Sem resposta.", 0.0))

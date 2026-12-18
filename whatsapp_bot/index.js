@@ -19,8 +19,8 @@ const NUMEROS_TESTE_PVD = ['5531971463005', '553171463005'];
 // Grupos liberados para o robô de AT (os demais ficam comentados até liberar)
 const GRUPOS_PERMITIDOS = [
     '120363431581631440@g.us',
-    // '120363425671219925@g.us',
-    // '120363142128658382@g.us',
+    // '120363400595483358@g.us',
+    '120363142128658382@g.us',
 ];
 
 // Tempo que o bot aguarda para juntar todas as fotos de um mesmo álbum (enviadas em conjunto)
@@ -47,7 +47,7 @@ async function iniciarShopeeWorker() {
             console.log('⚡ Worker Shopee SPX já está ativo na porta 3002!');
             return;
         }
-    } catch (_) {}
+    } catch (_) { }
 
     if (shopeeWorkerProc && !shopeeWorkerProc.killed) return;
     console.log('🚀 Iniciando Worker persistente da Shopee SPX (porta 3002)...');
@@ -71,7 +71,7 @@ async function iniciarShopeeWorker() {
 
 function encerrarShopeeWorker() {
     if (shopeeWorkerProc && !shopeeWorkerProc.killed) {
-        try { shopeeWorkerProc.kill(); } catch (_) {}
+        try { shopeeWorkerProc.kill(); } catch (_) { }
         shopeeWorkerProc = null;
     }
 }
@@ -271,7 +271,7 @@ async function executarLotePython({ client, chatId, replyToMsgId, mediaMsgs, ext
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ entradas: argumentos }),
-                signal: AbortSignal.timeout(185000),
+                signal: AbortSignal.timeout(310000),
             });
             if (respWorker.ok) {
                 const dataWorker = await respWorker.json();
