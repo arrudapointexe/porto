@@ -4,6 +4,8 @@ import subprocess
 import sys
 import os
 import json
+import html
+import uuid
 import base64
 import urllib.parse
 import requests
@@ -49,6 +51,11 @@ URL_SITE_ACAREACAO = (os.getenv("URL_SITE") or "https://imileacarea.streamlit.ap
 WHATSAPP_API_URL = (os.getenv("WHATSAPP_API_URL") or "http://127.0.0.1:3001").strip().rstrip("/")
 WHATSAPP_DESTINO_ACAREACAO = (os.getenv("WHATSAPP_DESTINO_ACAREACAO") or "5531971463005@c.us").strip()
 PASTA_PROVAS_ACAREACAO = os.path.join(DIRETORIO_BASE_BOT, "acareacao_provas")
+MAPA_MOTORISTAS_WPP = os.path.join(PASTA_PROVAS_ACAREACAO, "mapa_motoristas.json")
+
+_wpp_picker_lock = threading.Lock()
+_wpp_opcoes_contato = {}   # token curto -> {awb, nome, chatId, telefone, motorista_key}
+_wpp_busca_pendente = {}   # chat_id -> {awb, motorista_key}
 
 _validacoes_lock = threading.Lock()
 _validacoes_em_andamento = set()
@@ -247,17 +254,97 @@ def handle_validacao_comprovante(call):
             _validacoes_em_andamento.discard(chave_msg)
 
 
-def _enviar_acareacao_whatsapp_api(awb):
+def _carregar_mapa_motoristas_wpp():
+    try:
+        if os.path.isfile(MAPA_MOTORISTAS_WPP):
+            with open(MAPA_MOTORISTAS_WPP, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+    except Exception:
+        pass
+    return {}
+
+
+def _salvar_mapa_motorista_wpp(motorista_key, nome, chat_id_wpp, telefone=""):
+    chave = str(motorista_key or "").strip().upper()
+    if not chave or chave == "MOTORISTA" or not chat_id_wpp:
+        return
+    try:
+        os.makedirs(PASTA_PROVAS_ACAREACAO, exist_ok=True)
+        mapa = _carregar_mapa_motoristas_wpp()
+        mapa[chave] = {
+            "nome": str(nome or "").strip(),
+            "chatId": str(chat_id_wpp).strip(),
+            "telefone": str(telefone or "").strip(),
+        }
+        with open(MAPA_MOTORISTAS_WPP, "w", encoding="utf-8") as f:
+            json.dump(mapa, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"[WPP Mapa] Aviso ao salvar contato de {chave}: {e}")
+
+
+def _carregar_dados_acareacao(awb):
     awb_seguro = re.sub(r'[^A-Za-z0-9_-]', '', str(awb or '').strip())
     caminho_json = os.path.join(PASTA_PROVAS_ACAREACAO, f"{awb_seguro}.json")
     if not os.path.isfile(caminho_json):
+        return None, awb_seguro
+    with open(caminho_json, "r", encoding="utf-8") as f:
+        return json.load(f), awb_seguro
+
+
+def _formatar_tel_curto(tel):
+    d = re.sub(r'\D', '', str(tel or ''))
+    if d.startswith("55") and len(d) >= 12:
+        d = d[2:]
+    if len(d) == 11:
+        return f"({d[:2]}) {d[2:7]}-{d[7:]}"
+    if len(d) == 10:
+        return f"({d[:2]}) {d[2:6]}-{d[6:]}"
+    return d
+
+
+def _buscar_contatos_whatsapp_api(termo, limite=6):
+    try:
+        resp = requests.get(
+            f"{WHATSAPP_API_URL}/buscar_contato",
+            params={"q": str(termo or "").strip(), "limit": limite},
+            timeout=20,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            return True, data.get("contatos") or []
+        return False, f"HTTP {resp.status_code}"
+    except requests.exceptions.ConnectionError:
+        return False, "WhatsApp Bot offline na porta 3001. Inicie com 'node index.js' em c:\\bots\\whatsapp_bot."
+    except Exception as e:
+        return False, str(e)
+
+
+def _registrar_opcao_contato(awb, motorista_key, nome, chat_id_wpp, telefone=""):
+    token = uuid.uuid4().hex[:10]
+    with _wpp_picker_lock:
+        if len(_wpp_opcoes_contato) > 500:
+            # Limpa entradas mais antigas para não crescer indefinidamente
+            for k in list(_wpp_opcoes_contato.keys())[:250]:
+                _wpp_opcoes_contato.pop(k, None)
+        _wpp_opcoes_contato[token] = {
+            "awb": awb,
+            "motorista_key": motorista_key,
+            "nome": nome,
+            "chatId": chat_id_wpp,
+            "telefone": telefone,
+        }
+    return token
+
+
+def _enviar_acareacao_whatsapp_api(awb, destino_chat_id=None):
+    dados, awb_seguro = _carregar_dados_acareacao(awb)
+    if not dados:
         return False, f"Dados da acareação {awb_seguro} não encontrados (talvez seja antiga). Rode a extração novamente."
 
-    with open(caminho_json, "r", encoding="utf-8") as f:
-        dados = json.load(f)
-
     payload = {
-        "chatId": WHATSAPP_DESTINO_ACAREACAO,
+        "chatId": destino_chat_id or WHATSAPP_DESTINO_ACAREACAO,
         "message": dados.get("texto_whatsapp", ""),
         "images": [
             {"path": ft.get("path", ""), "caption": ft.get("caption", "")}
@@ -283,7 +370,99 @@ def _enviar_acareacao_whatsapp_api(awb):
         return False, str(e)
 
 
-@bot.callback_query_handler(func=lambda call: bool(call.data) and call.data.startswith(("wpp_acarea|", "wpp_lote|")))
+def _montar_teclado_contatos_whatsapp(awb, motorista_key, contatos, contato_salvo=None, numero_digitado=None):
+    markup = InlineKeyboardMarkup(row_width=1)
+    adicionados = set()
+
+    if contato_salvo and contato_salvo.get("chatId"):
+        tel_fmt = _formatar_tel_curto(contato_salvo.get("telefone", ""))
+        rotulo = f"⭐ {contato_salvo.get('nome', 'Contato salvo')}" + (f" ({tel_fmt})" if tel_fmt else "")
+        tok = _registrar_opcao_contato(
+            awb,
+            motorista_key,
+            contato_salvo.get("nome", "Contato salvo"),
+            contato_salvo["chatId"],
+            contato_salvo.get("telefone", ""),
+        )
+        markup.add(InlineKeyboardButton(text=rotulo[:60], callback_data=f"wpp_go|{tok}"))
+        adicionados.add(contato_salvo["chatId"])
+
+    if numero_digitado:
+        dig = re.sub(r'\D', '', str(numero_digitado))
+        if len(dig) in (10, 11):
+            dig = "55" + dig
+        if len(dig) >= 12:
+            cid_num = f"{dig}@c.us"
+            if cid_num not in adicionados:
+                tel_fmt = _formatar_tel_curto(dig)
+                tok = _registrar_opcao_contato(awb, motorista_key, tel_fmt or dig, cid_num, dig)
+                markup.add(InlineKeyboardButton(text=f"📲 Enviar direto p/ {tel_fmt or dig}", callback_data=f"wpp_go|{tok}"))
+                adicionados.add(cid_num)
+
+    for c in (contatos or [])[:6]:
+        cid = c.get("chatId")
+        if not cid or cid in adicionados:
+            continue
+        nome_c = str(c.get("nome") or c.get("telefone") or cid).strip()
+        tel_fmt = _formatar_tel_curto(c.get("telefone", ""))
+        rotulo = f"👤 {nome_c}" + (f" ({tel_fmt})" if tel_fmt and tel_fmt not in nome_c else "")
+        tok = _registrar_opcao_contato(awb, motorista_key, nome_c, cid, c.get("telefone", ""))
+        markup.add(InlineKeyboardButton(text=rotulo[:60], callback_data=f"wpp_go|{tok}"))
+        adicionados.add(cid)
+
+    markup.add(InlineKeyboardButton(text="🔎 Buscar outro nome / digitar nº", callback_data=f"wpp_search|{awb}"))
+    markup.add(InlineKeyboardButton(text="📥 Mandar p/ meu PVD (eu encaminho)", callback_data=f"wpp_acarea|{awb}"))
+    markup.add(InlineKeyboardButton(text="❌ Cancelar", callback_data=f"wpp_cancel|{awb}"))
+    return markup
+
+
+def _abrir_seletor_contato_whatsapp(chat_id, awb, termo_busca=None, numero_digitado=None):
+    dados, awb_seguro = _carregar_dados_acareacao(awb)
+    if not dados:
+        bot.send_message(chat_id, f"❌ Dados da acareação {awb_seguro} não encontrados. Rode a extração novamente.")
+        return
+
+    mot_completo = (dados.get("motorista_completo") or dados.get("motorista") or "MOTORISTA").strip().upper()
+    mot_primeiro = (dados.get("motorista") or mot_completo.split(" ")[0]).strip().upper()
+    mapa = _carregar_mapa_motoristas_wpp()
+    contato_salvo = mapa.get(mot_completo) or mapa.get(mot_primeiro)
+
+    termo_inicial = termo_busca or mot_completo
+    ok, res = _buscar_contatos_whatsapp_api(termo_inicial, limite=6)
+    if not ok:
+        bot.send_message(chat_id, f"❌ Não consegui consultar seus contatos do WhatsApp:\n{res}")
+        return
+
+    contatos = res
+    if not contatos and not termo_busca and mot_primeiro and mot_primeiro != mot_completo:
+        ok2, res2 = _buscar_contatos_whatsapp_api(mot_primeiro, limite=6)
+        if ok2:
+            contatos = res2
+
+    markup = _montar_teclado_contatos_whatsapp(
+        awb_seguro,
+        mot_completo,
+        contatos,
+        contato_salvo=contato_salvo,
+        numero_digitado=numero_digitado,
+    )
+
+    if contatos or contato_salvo or numero_digitado:
+        titulo = (
+            f"🎯 <b>Escolha o contato do WhatsApp</b> para enviar <b>{html.escape(mot_completo)}</b> "
+            f"(<code>{html.escape(awb_seguro)}</code>):"
+        )
+    else:
+        titulo = (
+            f"🤷 Não encontrei nenhum contato salvo com <b>{html.escape(termo_inicial)}</b> para "
+            f"<code>{html.escape(awb_seguro)}</code>.\nClique em <b>🔎 Buscar outro nome / digitar nº</b> abaixo:"
+        )
+    bot.send_message(chat_id, titulo, parse_mode="HTML", reply_markup=markup)
+
+
+@bot.callback_query_handler(
+    func=lambda call: bool(call.data) and call.data.startswith(("wpp_acarea|", "wpp_lote|", "wpp_pick|", "wpp_go|", "wpp_search|", "wpp_cancel|"))
+)
 def handle_enviar_acareacao_whatsapp(call):
     partes = call.data.split("|", 1)
     if len(partes) < 2:
@@ -292,6 +471,93 @@ def handle_enviar_acareacao_whatsapp(call):
 
     acao, alvo = partes[0], partes[1].strip()
     chat_id = call.message.chat.id
+    msg_id = call.message.message_id
+
+    if acao == "wpp_pick":
+        bot.answer_callback_query(call.id, "🔎 Buscando contato nos seus contatos do WhatsApp...")
+        threading.Thread(
+            target=_abrir_seletor_contato_whatsapp,
+            args=(chat_id, alvo),
+            daemon=True,
+        ).start()
+        return
+
+    if acao == "wpp_search":
+        dados, awb_seguro = _carregar_dados_acareacao(alvo)
+        mot_key = ((dados or {}).get("motorista_completo") or (dados or {}).get("motorista") or "MOTORISTA").strip().upper()
+        with _wpp_picker_lock:
+            _wpp_busca_pendente[chat_id] = {"awb": awb_seguro, "motorista_key": mot_key}
+        bot.answer_callback_query(call.id, "🔎 Digite o nome ou número no chat!")
+        markup_cancel = InlineKeyboardMarkup(row_width=1)
+        markup_cancel.add(InlineKeyboardButton(text="❌ Cancelar busca", callback_data=f"wpp_cancel|{awb_seguro}"))
+        bot.send_message(
+            chat_id,
+            f"🔎 Digite o <b>nome do contato</b> (como está salvo no seu WhatsApp) ou o <b>número com DDD</b> (ex: <code>31999998888</code>) para o pacote <code>{html.escape(awb_seguro)}</code>:",
+            parse_mode="HTML",
+            reply_markup=markup_cancel,
+        )
+        return
+
+    if acao == "wpp_cancel":
+        with _wpp_picker_lock:
+            _wpp_busca_pendente.pop(chat_id, None)
+        bot.answer_callback_query(call.id, "Cancelado.")
+        try:
+            bot.edit_message_text("❌ Envio cancelado.", chat_id=chat_id, message_id=msg_id, reply_markup=None)
+        except Exception:
+            pass
+        return
+
+    if acao == "wpp_go":
+        with _wpp_picker_lock:
+            opcao = _wpp_opcoes_contato.get(alvo)
+        if not opcao:
+            bot.answer_callback_query(call.id, "⚠️ Opção expirada. Clique em 'Enviar p/ Motorista' novamente.")
+            return
+
+        nome_dest = opcao["nome"]
+        awb_dest = opcao["awb"]
+        bot.answer_callback_query(call.id, f"📤 Enviando para {nome_dest}...")
+        try:
+            bot.edit_message_text(
+                f"⏳ Enviando fotos + mensagem padrão de <code>{html.escape(awb_dest)}</code> para <b>{html.escape(nome_dest)}</b>...",
+                chat_id=chat_id,
+                message_id=msg_id,
+                parse_mode="HTML",
+                reply_markup=None,
+            )
+        except Exception:
+            pass
+
+        def _worker_destino():
+            ok, info = _enviar_acareacao_whatsapp_api(awb_dest, destino_chat_id=opcao["chatId"])
+            if ok:
+                _salvar_mapa_motorista_wpp(
+                    opcao.get("motorista_key"),
+                    nome_dest,
+                    opcao["chatId"],
+                    opcao.get("telefone", ""),
+                )
+                txt_ok = (
+                    f"✅ <b>Enviado no WhatsApp para {html.escape(nome_dest)}!</b>\n"
+                    f"({html.escape(info)})"
+                )
+                try:
+                    bot.edit_message_text(txt_ok, chat_id=chat_id, message_id=msg_id, parse_mode="HTML")
+                except Exception:
+                    bot.send_message(chat_id, txt_ok, parse_mode="HTML")
+            else:
+                txt_err = f"❌ Falha ao enviar para <b>{html.escape(nome_dest)}</b>:\n{html.escape(str(info))}"
+                markup_retry = InlineKeyboardMarkup(row_width=1)
+                markup_retry.add(InlineKeyboardButton(text="🔎 Escolher outro contato", callback_data=f"wpp_pick|{awb_dest}"))
+                markup_retry.add(InlineKeyboardButton(text="📥 Mandar p/ meu PVD", callback_data=f"wpp_acarea|{awb_dest}"))
+                try:
+                    bot.edit_message_text(txt_err, chat_id=chat_id, message_id=msg_id, parse_mode="HTML", reply_markup=markup_retry)
+                except Exception:
+                    bot.send_message(chat_id, txt_err, parse_mode="HTML", reply_markup=markup_retry)
+
+        threading.Thread(target=_worker_destino, daemon=True).start()
+        return
 
     if acao == "wpp_acarea":
         bot.answer_callback_query(call.id, "📤 Enviando fotos + mensagem pro seu WhatsApp...")
@@ -345,6 +611,25 @@ def handle_enviar_acareacao_whatsapp(call):
                 bot.send_message(chat_id, f"❌ Erro ao enviar lote pro WhatsApp: {e}")
 
         threading.Thread(target=_worker_lote, daemon=True).start()
+
+
+@bot.message_handler(func=lambda msg: bool(msg.text) and not msg.text.startswith('/') and msg.chat.id in _wpp_busca_pendente)
+def handle_busca_manual_contato_whatsapp(msg):
+    chat_id = msg.chat.id
+    with _wpp_picker_lock:
+        pendencia = _wpp_busca_pendente.pop(chat_id, None)
+    if not pendencia:
+        return
+
+    termo = (msg.text or "").strip()
+    digitos = re.sub(r'\D', '', termo)
+    eh_numero = len(digitos) >= 10 and len(digitos) <= 13 and len(re.sub(r'[\d\s()+-]', '', termo)) == 0
+    threading.Thread(
+        target=_abrir_seletor_contato_whatsapp,
+        args=(chat_id, pendencia["awb"]),
+        kwargs={"termo_busca": termo, "numero_digitado": digitos if eh_numero else None},
+        daemon=True,
+    ).start()
 
 #sla e lat
 def executar_fluxo_sla(sigla, usuario, senha, chat_id):

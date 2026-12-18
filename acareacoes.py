@@ -246,6 +246,7 @@ def salvar_pacote_whatsapp_acareacao(row, sigla_base, fotos=None):
         "awb": awb,
         "base": sigla_base,
         "motorista": primeiro_nome,
+        "motorista_completo": (nome_limpo or primeiro_nome).upper(),
         "texto_whatsapp": gerar_texto_whatsapp_acareacao(row, sigla_base),
         "fotos": fotos_salvas,
     }
@@ -685,7 +686,13 @@ def enviar_resumo_acareacoes_telegram(bot, chat_id, df_final, sigla, fotos_por_a
             markup_unico = InlineKeyboardMarkup(row_width=1)
             markup_unico.add(
                 InlineKeyboardButton(
-                    text=f"📤 Enviar p/ meu Whats (Fotos + Msg) — {primeiro_nome}",
+                    text=f"📤 Enviar p/ Motorista (Fotos + Msg) — {primeiro_nome}",
+                    callback_data=f"wpp_pick|{awb_norm}"
+                )
+            )
+            markup_unico.add(
+                InlineKeyboardButton(
+                    text=f"📥 Mandar p/ meu PVD (Fotos + Msg)",
                     callback_data=f"wpp_acarea|{awb_norm}"
                 )
             )

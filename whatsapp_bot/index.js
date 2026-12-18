@@ -604,9 +604,151 @@ async function enviarComFallbackDestino(client, destinoPrincipal, fnEnvio) {
     throw ultimoErro || new Error(`Não foi possível resolver destino válido para ${destinoPrincipal}`);
 }
 
+async function buscarContatosWhatsApp(client, termo, limite = 8) {
+    const qRaw = String(termo || '').trim();
+    if (!qRaw || !client.page || typeof client.page.evaluate !== 'function') return [];
+
+    const resultados = await client.page.evaluate(async ({ query, maxItens, proprioLid }) => {
+        const norm = (s) => String(s || '')
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .toLowerCase()
+            .replace(/\s+/g, ' ')
+            .trim();
+        const digitos = (s) => String(s || '').replace(/\D/g, '');
+        const getSer = (w) => {
+            if (!w) return '';
+            if (typeof w === 'string') return w.trim();
+            if (typeof w._serialized === 'string') return w._serialized.trim();
+            if (w.user && w.server) return `${w.user}@${w.server}`;
+            return '';
+        };
+
+        const qNorm = norm(query);
+        const qDig = digitos(query);
+        const palavras = qNorm.split(' ').filter((p) => p.length >= 2);
+        const mapa = new Map();
+
+        const registrar = (cid, nome, isSaved, isMe) => {
+            if (!cid || !cid.includes('@')) return;
+            if (cid.endsWith('@g.us') || cid.endsWith('@newsletter') || cid.endsWith('@broadcast')) return;
+            if (isMe || (proprioLid && cid === proprioLid)) return;
+            const nomeLimpo = String(nome || '').trim();
+            const existente = mapa.get(cid);
+            if (!existente) {
+                mapa.set(cid, { chatId: cid, nome: nomeLimpo, isSaved: Boolean(isSaved) });
+            } else {
+                if ((!existente.nome || (!existente.isSaved && isSaved)) && nomeLimpo) {
+                    existente.nome = nomeLimpo;
+                    existente.isSaved = Boolean(isSaved);
+                }
+            }
+        };
+
+        try {
+            if (window.WPP?.contact?.list) {
+                const contacts = await window.WPP.contact.list();
+                for (const c of (contacts || [])) {
+                    const cid = getSer(c && c.id);
+                    const nome = c?.name || c?.shortName || c?.verifiedName || c?.pushname || c?.formattedName || '';
+                    registrar(cid, nome, Boolean(c?.name || c?.isMyContact), Boolean(c?.isMe));
+                }
+            }
+        } catch (_) {}
+
+        try {
+            if (window.WPP?.chat?.list) {
+                const chats = await window.WPP.chat.list({ onlyUsers: true });
+                for (const ch of (chats || [])) {
+                    const cid = getSer(ch && ch.id);
+                    const nome = ch?.name || ch?.contact?.name || ch?.contact?.shortName || ch?.contact?.pushname || ch?.formattedTitle || '';
+                    registrar(cid, nome, Boolean(ch?.contact?.name || ch?.contact?.isMyContact), Boolean(ch?.isMe || ch?.contact?.isMe));
+                }
+            }
+        } catch (_) {}
+
+        const pontuados = [];
+        for (const item of mapa.values()) {
+            const nomeNorm = norm(item.nome);
+            const telDig = item.chatId.endsWith('@c.us') ? digitos(item.chatId) : '';
+            let score = 0;
+
+            if (qDig.length >= 4 && telDig && telDig.includes(qDig)) {
+                score = Math.max(score, 95);
+            }
+            if (nomeNorm) {
+                if (nomeNorm === qNorm) score = Math.max(score, 120);
+                else if (nomeNorm.startsWith(qNorm)) score = Math.max(score, 100);
+                else if (nomeNorm.includes(qNorm)) score = Math.max(score, 85);
+                else if (palavras.length > 0) {
+                    const todasBatem = palavras.every((p) => nomeNorm.includes(p));
+                    if (todasBatem) score = Math.max(score, 90);
+                    else if (nomeNorm.startsWith(palavras[0])) score = Math.max(score, 70);
+                    else if (nomeNorm.includes(palavras[0])) score = Math.max(score, 55);
+                }
+            }
+
+            if (score > 0) {
+                if (item.isSaved) score += 10;
+                pontuados.push({ ...item, telefone: telDig, score });
+            }
+        }
+
+        pontuados.sort((a, b) => b.score - a.score || a.nome.localeCompare(b.nome));
+        const top = pontuados.slice(0, maxItens * 2);
+
+        // Enriquece telefone / deduplica @lid + @c.us da mesma pessoa nos top resultados
+        const finais = [];
+        const vistosChave = new Set();
+        for (const it of top) {
+            let tel = it.telefone;
+            let chatPreferido = it.chatId;
+            try {
+                if (window.WPP?.contact?.getPnLidEntry) {
+                    const entry = await window.WPP.contact.getPnLidEntry(it.chatId);
+                    if (entry) {
+                        const lidSer = getSer(entry.lid);
+                        const pnSer = getSer(entry.phoneNumber);
+                        if (pnSer) tel = digitos(pnSer);
+                        if (lidSer && lidSer.endsWith('@lid')) chatPreferido = lidSer;
+                    }
+                }
+            } catch (_) {}
+
+            const chaveDedup = tel ? `tel:${tel.slice(-8)}` : `id:${chatPreferido}`;
+            if (vistosChave.has(chaveDedup)) continue;
+            vistosChave.add(chaveDedup);
+
+            finais.push({
+                nome: it.nome || tel || chatPreferido,
+                telefone: tel,
+                chatId: chatPreferido,
+            });
+            if (finais.length >= maxItens) break;
+        }
+
+        return finais;
+    }, { query: qRaw, maxItens: limite, proprioLid: meuProprioLid });
+
+    return resultados || [];
+}
+
 function startExpress(client) {
     app.get('/health', (_req, res) => {
         res.json({ ok: true });
+    });
+
+    app.get('/buscar_contato', async (req, res) => {
+        try {
+            const q = String(req.query.q || '').trim();
+            const limite = Math.min(12, Math.max(1, parseInt(req.query.limit || '8', 10) || 8));
+            if (!q) return res.json({ success: true, contatos: [] });
+            const contatos = await buscarContatosWhatsApp(client, q, limite);
+            res.json({ success: true, contatos });
+        } catch (error) {
+            console.error('❌ Erro em /buscar_contato:', error);
+            res.status(500).json({ success: false, error: error.message, contatos: [] });
+        }
     });
 
     app.post('/send_message', async (req, res) => {

@@ -194,10 +194,11 @@ class TestAcareacoes(unittest.TestCase):
         markup_resumo = bot_mock.send_message.call_args_list[0].kwargs.get("reply_markup")
         self.assertIsNotNone(markup_resumo)
         self.assertTrue(markup_resumo.keyboard[0][0].callback_data.startswith("wpp_lote|"))
-        # Confirma reply_to_message_id=999 e botão wpp_acarea| no 1º AWB
+        # Confirma reply_to_message_id=999 e botões wpp_pick| e wpp_acarea| no 1º AWB
         self.assertEqual(bot_mock.send_message.call_args_list[1].kwargs.get("reply_to_message_id"), 999)
         markup_awb1 = bot_mock.send_message.call_args_list[1].kwargs.get("reply_markup")
-        self.assertEqual(markup_awb1.keyboard[0][0].callback_data, "wpp_acarea|3320165507496")
+        self.assertEqual(markup_awb1.keyboard[0][0].callback_data, "wpp_pick|3320165507496")
+        self.assertEqual(markup_awb1.keyboard[1][0].callback_data, "wpp_acarea|3320165507496")
 
 
 if __name__ == "__main__":
