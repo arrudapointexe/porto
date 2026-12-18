@@ -42,6 +42,8 @@ const SCRIPT_PATH = 'C:\\bots\\shopee_at_automator.py';
 const recentMediaByKey = {};    // key -> [{ msgObj, time }]
 const pendingAlbumsByKey = {};  // key -> { chatId, replyToMsgId, mediaMsgs: [], extraCodes: Set, timer }
 const sentByBotIds = new Set(); // evita loop em mensagens enviadas pelo próprio bot
+const resolvedDestinoCache = new Map(); // cache de destino resolvido (ex: 5531971463005@c.us -> 278842648350765@lid)
+let ultimoChatPvdConhecido = null;
 const processingQueue = [];
 let isProcessingQueue = false;
 
@@ -336,6 +338,9 @@ function start(client) {
 
             const chatId = obterChatDestino(msg);
             if (!chatAutorizado(msg, chatId)) return;
+            if (chatId && !String(chatId).endsWith('@g.us') && (msg.fromMe || ehNumeroTeste(chatId) || ehNumeroTeste(msg.from) || ehNumeroTeste(msg.to))) {
+                ultimoChatPvdConhecido = String(chatId);
+            }
 
             const senderKey = `${chatId}::${msg.author || msg.from || 'self'}`;
             const msgText = (msg.type === 'chat') ? (msg.body || '') : (msg.caption || '');
@@ -402,6 +407,37 @@ function registrarMensagemEnviada(sent) {
     if (idStr) sentByBotIds.add(idStr);
 }
 
+function extrairIdSerializado(obj) {
+    if (!obj) return '';
+    if (typeof obj === 'string') return obj.trim();
+    if (typeof obj._serialized === 'string') return obj._serialized.trim();
+    if (obj.user && obj.server) return `${obj.user}@${obj.server}`;
+    return '';
+}
+
+function gerarVariantesTelefoneBR(chatId) {
+    const out = [];
+    const limpo = String(chatId || '').trim();
+    if (!limpo) return out;
+    if (limpo.endsWith('@lid') || limpo.endsWith('@g.us')) {
+        out.push(limpo);
+        return out;
+    }
+    const digitos = extrairDigitos(limpo);
+    if (!digitos) {
+        out.push(limpo);
+        return out;
+    }
+    out.push(`${digitos}@c.us`);
+    // Brasil: 55 + DDD (2) + 9 + 8 dígitos (13 dígitos) <-> sem o 9 (12 dígitos)
+    if (digitos.startsWith('55') && digitos.length === 13 && digitos[4] === '9') {
+        out.push(`${digitos.slice(0, 4)}${digitos.slice(5)}@c.us`);
+    } else if (digitos.startsWith('55') && digitos.length === 12) {
+        out.push(`${digitos.slice(0, 4)}9${digitos.slice(4)}@c.us`);
+    }
+    return [...new Set(out)];
+}
+
 async function resolverChatDestino(client, chatIdSolicitado) {
     if (chatIdSolicitado && String(chatIdSolicitado).trim()) {
         const limpo = String(chatIdSolicitado).trim();
@@ -411,29 +447,140 @@ async function resolverChatDestino(client, chatIdSolicitado) {
     if (envDestino) {
         return envDestino.includes('@') ? envDestino : `${extrairDigitos(envDestino)}@c.us`;
     }
+    if (ultimoChatPvdConhecido) return ultimoChatPvdConhecido;
     try {
         if (typeof client.getWid === 'function') {
-            const wid = await client.getWid();
+            const wid = extrairIdSerializado(await client.getWid());
             if (wid) return wid;
         }
     } catch (_) {}
     return `${NUMEROS_TESTE_PVD[0]}@c.us`;
 }
 
-async function enviarComFallbackDestino(client, destinoPrincipal, fnEnvio) {
-    try {
-        return { destino: destinoPrincipal, sent: await fnEnvio(destinoPrincipal) };
-    } catch (errPrimeiro) {
+async function resolverCandidatosDestino(client, destinoPrincipal) {
+    const candidatos = [];
+    const add = (id) => {
+        const s = extrairIdSerializado(id);
+        if (s && !candidatos.includes(s)) candidatos.push(s);
+    };
+
+    // 0. Se já descobrimos um LID/WID que funcionou antes para este destino, tenta ele primeiro
+    const emCache = resolvedDestinoCache.get(destinoPrincipal);
+    if (emCache) add(emCache);
+
+    const ehProprioNumero = ehNumeroTeste(destinoPrincipal);
+    const variantes = gerarVariantesTelefoneBR(destinoPrincipal);
+
+    // 1. Se for o próprio número de teste/PVD, checa também WID/LID do próprio aparelho logado
+    if (ehProprioNumero) {
+        if (ultimoChatPvdConhecido) add(ultimoChatPvdConhecido);
         try {
-            if (typeof client.getWid === 'function') {
-                const wid = await client.getWid();
-                if (wid && wid !== destinoPrincipal) {
-                    return { destino: wid, sent: await fnEnvio(wid) };
+            if (typeof client.getHostDevice === 'function') {
+                const host = await client.getHostDevice();
+                if (host) {
+                    add(host.lid);
+                    add(host.wid);
+                    add(host.id);
+                    if (host.phone && host.phone.wa_version) {
+                        add(host.me);
+                    }
                 }
             }
         } catch (_) {}
-        throw errPrimeiro;
+        try {
+            if (typeof client.getWid === 'function') {
+                const wid = extrairIdSerializado(await client.getWid());
+                if (wid) {
+                    variantes.push(wid);
+                    if (typeof client.getPnLidEntry === 'function') {
+                        try {
+                            const entry = await client.getPnLidEntry(wid);
+                            if (entry) {
+                                add(entry.lid);
+                                add(entry.phoneNumber);
+                            }
+                        } catch (_) {}
+                    }
+                }
+            }
+        } catch (_) {}
     }
+
+    // 2. Para cada variante (com e sem 9º dígito), resolve status e LID oficial no WhatsApp Web
+    const variantesUnicas = [...new Set(variantes)];
+    for (const v of variantesUnicas) {
+        if (v.endsWith('@lid') || v.endsWith('@g.us')) {
+            add(v);
+            continue;
+        }
+        if (typeof client.getPnLidEntry === 'function') {
+            try {
+                const entry = await client.getPnLidEntry(v);
+                if (entry) {
+                    add(entry.lid);
+                    add(entry.phoneNumber);
+                }
+            } catch (_) {}
+        }
+        if (typeof client.checkNumberStatus === 'function') {
+            try {
+                const st = await client.checkNumberStatus(v);
+                const verifiedId = extrairIdSerializado(st && st.id);
+                if (verifiedId) {
+                    if (typeof client.getPnLidEntry === 'function') {
+                        try {
+                            const entry2 = await client.getPnLidEntry(verifiedId);
+                            if (entry2 && entry2.lid) add(entry2.lid);
+                        } catch (_) {}
+                    }
+                    add(verifiedId);
+                }
+            } catch (_) {}
+        }
+        add(v);
+    }
+
+    // 3. Fallback extra: busca o chat do próprio número na lista de conversas abertas
+    if (ehProprioNumero && typeof client.listChats === 'function') {
+        try {
+            const chats = await client.listChats({ onlyUsers: true });
+            for (const c of (chats || [])) {
+                const cid = extrairIdSerializado(c && c.id);
+                if (cid && (ehNumeroTeste(cid) || (c.contact && c.contact.isMe))) {
+                    add(cid);
+                }
+            }
+        } catch (_) {}
+    }
+
+    // Prioriza @lid antes de @c.us (WhatsApp Web 2.3000+ exige LID quando o usuário já migrou)
+    candidatos.sort((a, b) => {
+        const score = (x) => (x === emCache ? 0 : x.endsWith('@lid') ? 1 : 2);
+        return score(a) - score(b);
+    });
+
+    return candidatos;
+}
+
+async function enviarComFallbackDestino(client, destinoPrincipal, fnEnvio) {
+    const candidatos = await resolverCandidatosDestino(client, destinoPrincipal);
+    let ultimoErro = null;
+
+    for (const cand of candidatos) {
+        try {
+            const sent = await fnEnvio(cand);
+            resolvedDestinoCache.set(destinoPrincipal, cand);
+            if (cand !== destinoPrincipal) {
+                console.log(`🔁 [WhatsApp] Destino resolvido: ${destinoPrincipal} -> ${cand}`);
+            }
+            return { destino: cand, sent };
+        } catch (err) {
+            ultimoErro = err;
+            console.warn(`⚠️ Falha ao enviar para ${cand}: ${err.message}`);
+        }
+    }
+
+    throw ultimoErro || new Error(`Não foi possível resolver destino válido para ${destinoPrincipal}`);
 }
 
 function startExpress(client) {
