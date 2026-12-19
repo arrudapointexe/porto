@@ -600,44 +600,139 @@ def _extrair_info_pedido_spx(page, codigo_rastreio):
 
 def _receber_pacote_na_base(page, codigo_rastreio):
     """Realiza o Recebimento na Base (Hub Receive) no SPX para o pacote informado."""
-    urls_recebimento = [
-        "https://spx.shopee.com.br/#/generalReceiveTaskOps/singleReceiveNew",
-        "https://spx.shopee.com.br/#/generalReceiveTaskOps/singleReceiveNew/RT202610053JWUA",
-    ]
-    seletor_input = (
-        "input[placeholder='Por favor, insira'], "
-        "input[placeholder*='insira' i], "
-        "input[placeholder*='escaneie' i], "
-        "input[placeholder*='enter' i], "
-        "input[placeholder*='scan' i]"
-    )
-
-    input_rec = None
-    for url_rec in urls_recebimento:
-        try:
-            page.goto(url_rec, wait_until="domcontentloaded")
-            cand = page.locator(seletor_input).first
-            cand.wait_for(state="visible", timeout=25000)
-            input_rec = cand
-            break
-        except Exception:
-            continue
-
-    if input_rec is None:
-        return False, "Tela de Recebimento na Base não abriu (campo de bipagem não encontrado)."
-
-    input_rec.fill(codigo_rastreio)
-    input_rec.press("Enter")
-    page.wait_for_timeout(4000)
-
+    url_rec = "https://spx.shopee.com.br/#/generalReceiveTaskOps/singleReceiveNew"
     try:
-        toast = page.locator(".ssc-toast, .el-message, .ssc-message").filter(
-            has_text=re.compile(r"erro|fail|já|already|cannot|não pode|nao pode|inválid|invalid", re.IGNORECASE)
-        ).first
-        if toast.count() > 0 and toast.is_visible(timeout=1000):
-            return False, toast.inner_text().strip()
+        page.goto(url_rec, wait_until="domcontentloaded")
+        page.wait_for_timeout(1200)
+        # Dá F5 (reload) na tela de recebimento para evitar travamento do roteador SPA do SPX
+        page.reload(wait_until="domcontentloaded")
+    except Exception as e_nav:
+        print(f"[SPX REC] Aviso ao abrir/recarregar recebimento: {e_nav}", file=sys.stderr, flush=True)
+
+    # Aguarda qualquer input visível da área principal (fora da sidebar) carregar após o F5
+    try:
+        page.wait_for_function(
+            """() => {
+                const inputs = Array.from(document.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])'));
+                return inputs.some(inp => {
+                    if (inp.disabled || inp.readOnly) return false;
+                    if (inp.closest('aside, nav, [class*="sidebar"], [class*="sider"]')) return false;
+                    const r = inp.getBoundingClientRect();
+                    return r.width > 80 && r.height > 18 && r.left >= 200;
+                });
+            }""",
+            timeout=25000,
+        )
     except Exception:
         pass
+    page.wait_for_timeout(1000)
+
+    # Inspeciona todos os inputs visíveis na área principal para escolher o campo EXATO de bipagem do pedido (nunca Busca/Peso/Data!)
+    info_inputs = page.evaluate(r"""() => {
+        const clean = s => (s || '').replace(/\s+/g, ' ').trim();
+        const inputs = Array.from(document.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])'));
+        const lista = [];
+        inputs.forEach((inp, domIdx) => {
+            if (inp.disabled || inp.readOnly) return;
+            if (inp.closest('aside, nav, [class*="sidebar"], [class*="sider"]')) return;
+            const r = inp.getBoundingClientRect();
+            if (r.width < 60 || r.height < 16 || r.left < 180) return;
+            const ph = clean(inp.getAttribute('placeholder'));
+            const nm = clean(inp.getAttribute('name'));
+            const tp = clean(inp.getAttribute('type') || 'text').toLowerCase();
+            const formItem = inp.closest('.ssc-form-item, .el-form-item, .ant-form-item, [class*="form-item"], [class*="scan"], [class*="input"]');
+            const labelEl = formItem ? formItem.querySelector('label, .label, [class*="label"]') : null;
+            const lbl = clean(labelEl ? labelEl.innerText : '');
+            const ctxTxt = `${lbl} ${ph} ${nm}`.toLowerCase();
+            // Ignora campos de peso, dimensão, data, pesquisa global e número de tarefa
+            const ehProibido = /(peso|weight|kg|largura|altura|comprimento|length|width|height|busca|search|data|date|hora|time|placa|plate|motorista|driver)/.test(ctxTxt);
+            let score = 0;
+            if (ehProibido || tp === 'number') {
+                score = -100;
+            } else {
+                if (/(spx\s*tn|tn\/to|tracking|rastre|waybill|pedido|order|pacote|parcel|awb)/.test(ctxTxt)) score += 100;
+                if (/(escaneie|scan|bipar|bipe)/.test(ctxTxt)) score += 60;
+                if (/(insira|enter|digite)/.test(ctxTxt)) score += 20;
+                if (r.width >= 200) score += 10;
+            }
+            inp.setAttribute('data-bot-rec-idx', String(domIdx));
+            lista.push({ domIdx, ph, lbl, nm, tp, x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), score });
+        });
+        return lista;
+    }""")
+
+    print(f"[SPX REC] Inputs visíveis para {codigo_rastreio}: {info_inputs}", file=sys.stderr, flush=True)
+
+    candidatos_validos = [it for it in (info_inputs or []) if it.get("score", -1) >= 0]
+    if not candidatos_validos:
+        return False, "Tela de Recebimento na Base não abriu (campo de bipagem não encontrado)."
+
+    candidatos_validos.sort(key=lambda it: (-it["score"], it["y"], it["x"]))
+    escolhido = candidatos_validos[0]
+    print(f"[SPX REC] Campo escolhido: {escolhido}", file=sys.stderr, flush=True)
+
+    input_rec = page.locator(f"input[data-bot-rec-idx='{escolhido['domIdx']}']").first
+    input_rec.click(force=True)
+    page.wait_for_timeout(200)
+    input_rec.fill("")
+    page.wait_for_timeout(150)
+    input_rec.fill(codigo_rastreio)
+    page.wait_for_timeout(250)
+
+    # Confirma se o valor digitado no campo é realmente o código BR... antes de apertar Enter
+    try:
+        valor_no_campo = (input_rec.input_value() or "").strip()
+        if valor_no_campo.upper() != codigo_rastreio.upper():
+            print(f"[SPX REC] Valor no campo divergiu ('{valor_no_campo}' != '{codigo_rastreio}'), redigitando...", file=sys.stderr, flush=True)
+            input_rec.click(force=True)
+            page.keyboard.press("Control+A")
+            page.keyboard.press("Backspace")
+            page.keyboard.type(codigo_rastreio, delay=30)
+            page.wait_for_timeout(250)
+    except Exception:
+        pass
+
+    input_rec.press("Enter")
+
+    # Aguarda até 8s confirmando se apareceu erro ou se o código foi recebido na tabela/tela
+    erro_toast = ""
+    recebido_confirmado = False
+    for _ in range(16):
+        page.wait_for_timeout(500)
+        try:
+            toast = page.locator(".ssc-toast, .el-message, .ssc-message, .ant-message-notice").filter(
+                has_text=re.compile(r"erro|fail|já|already|cannot|não pode|nao pode|inválid|invalid|not found|não encontrado", re.IGNORECASE)
+            ).first
+            if toast.count() > 0 and toast.is_visible(timeout=200):
+                erro_toast = toast.inner_text().strip()
+                if erro_toast:
+                    break
+        except Exception:
+            pass
+        try:
+            if page.locator(f"td:has-text('{codigo_rastreio}'), tr:has-text('{codigo_rastreio}'), div.cell:has-text('{codigo_rastreio}')").count() > 0:
+                recebido_confirmado = True
+                break
+        except Exception:
+            pass
+
+    if erro_toast:
+        print(f"[SPX REC] Erro retornado pelo SPX ao receber {codigo_rastreio}: {erro_toast}", file=sys.stderr, flush=True)
+        return False, erro_toast
+
+    if not recebido_confirmado:
+        # Ainda tenta verificar se apareceu toast de sucesso
+        try:
+            toast_ok = page.locator(".ssc-toast, .el-message, .ssc-message, .ant-message-notice").filter(
+                has_text=re.compile(r"sucesso|success|recebido|received", re.IGNORECASE)
+            ).first
+            if toast_ok.count() > 0 and toast_ok.is_visible(timeout=500):
+                recebido_confirmado = True
+        except Exception:
+            pass
+
+    if not recebido_confirmado:
+        return False, "O pacote não apareceu na lista de recebidos após bipar no SPX (verifique o campo de recebimento)."
 
     return True, "OK"
 
