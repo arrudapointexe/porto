@@ -1065,10 +1065,12 @@ def rodar_automacao_acareacao(sigla, usuario, senha, bot=None, chat_id=None, mod
 
             # MUDAR PAGINAÇÃO PARA 100
             log("Ajustando paginação para 100...")
+            frame_tabela = None
             for frame in page.frames:
                 try:
                     caixa_paginacao = frame.locator('.imile-pagination-options .imile-select-selector').first
                     if caixa_paginacao.is_visible(timeout=3000):
+                        frame_tabela = frame
                         texto_atual = frame.locator('.imile-pagination-options .imile-select-selection-item').first.inner_text()
                         if "100" not in texto_atual:
                             caixa_paginacao.click(force=True)
@@ -1085,134 +1087,239 @@ def rodar_automacao_acareacao(sigla, usuario, senha, bot=None, chat_id=None, mod
             # Mais uma folguinha extra antes de ler
             page.wait_for_timeout(8000)
 
-            # BUSCA DE CÓDIGOS EM PROCESSING
-            log("Buscando códigos em Processing (ignorando já respondidos/fechados pelo TikTok)...")
+            # BUSCA DE CÓDIGOS EM PROCESSING (PERCORRENDO TODAS AS PÁGINAS DA PAGINAÇÃO)
+            log("Buscando códigos em Processing em todas as páginas (ignorando já respondidos/fechados pelo TikTok)...")
+            JS_EXTRAIR_TABELA = r'''() => {
+                try {
+                    const itens = [];
+                    const rows = document.querySelectorAll("tbody tr");
+                    const extrairTextoCompleto = (el) => {
+                        if (!el) return "";
+                        const txt = (el.textContent || "").trim();
+                        const directTitle = (el.getAttribute("title") || "").trim();
+                        const childWithTitle = el.querySelector("[title]");
+                        const childTitle = childWithTitle ? (childWithTitle.getAttribute("title") || "").trim() : "";
+                        const melhorTitle = directTitle.length >= childTitle.length ? directTitle : childTitle;
+                        if (melhorTitle && (txt.endsWith("...") || melhorTitle.length > txt.length)) {
+                            return melhorTitle;
+                        }
+                        return txt;
+                    };
+                    const headers = Array.from(document.querySelectorAll("thead th")).map(h => extrairTextoCompleto(h));
+
+                    const awbIndex = headers.findIndex(h => h.includes("Related AWB") || h.includes("Waybill") || h.includes("AWB"));
+                    const createIndex = headers.findIndex(h => {
+                        const hl = h.toLowerCase();
+                        return (
+                            hl.includes("create time") ||
+                            hl.includes("creation time") ||
+                            hl.includes("created time") ||
+                            hl.includes("criar tempo") ||
+                            hl.includes("criar te") ||
+                            hl.includes("hora de cria") ||
+                            hl.includes("data de cria")
+                        );
+                    });
+                    const prazoIndex = headers.findIndex(h => h.includes("Deadline Process Time") || h.includes("Prazo"));
+                    const statusIndex = headers.findIndex(h => h.includes("Handling Status") || h.includes("Status") || h.includes("Estado"));
+                    const subTypeIndex = headers.findIndex(h => h.includes("Ticket Sub Type") || h.includes("Sub Type") || h.includes("Subtipo"));
+                    const replyIndex = headers.findIndex(h => {
+                        const hl = h.toLowerCase();
+                        return (
+                            hl.includes("latest reply content") ||
+                            hl.includes("last reply content") ||
+                            hl.includes("reply content") ||
+                            hl.includes("conteúdo da resposta") ||
+                            hl.includes("conteudo da resposta") ||
+                            hl.includes("conteúdo da última resposta") ||
+                            hl.includes("conteudo da ultima resposta") ||
+                            hl.includes("última resposta") ||
+                            hl.includes("ultima resposta")
+                        );
+                    });
+
+                    let totalLinhas = 0;
+                    let primeiraLinha = "";
+                    rows.forEach(row => {
+                        const cells = Array.from(row.querySelectorAll("td"));
+                        if (!cells || cells.length === 0) return;
+                        totalLinhas++;
+                        if (!primeiraLinha) {
+                            primeiraLinha = cells.map(c => (c.textContent || "").trim()).join("|").slice(0, 140);
+                        }
+
+                        let status = "";
+                        if (statusIndex >= 0 && cells[statusIndex]) {
+                            status = cells[statusIndex].textContent.trim();
+                        }
+                        if (!status || !status.includes("Processing")) {
+                            status = cells.some(c => c.textContent.trim().includes("Processing")) ? "Processing" : status;
+                        }
+
+                        if (status.includes("Processing")) {
+                            let codigo = "";
+                            let data_criacao = "";
+                            let prazo = "N/A";
+                            let sub_tipo = "N/A";
+                            let ultima_resposta = "";
+
+                            if (awbIndex >= 0 && cells[awbIndex]) {
+                                codigo = cells[awbIndex].textContent.trim();
+                            } 
+                            
+                            // Fallback robusto se codigo estiver vazio ou apenas espacos
+                            if (!codigo || codigo.length < 5) {
+                                const match = cells.map(c => c.textContent.trim()).join(' ').match(/\b\d{13,15}\b/);
+                                if (match) codigo = match[0];
+                            }
+
+                            if (createIndex >= 0 && cells[createIndex]) {
+                                data_criacao = extrairTextoCompleto(cells[createIndex]);
+                            }
+
+                            if (prazoIndex >= 0 && cells[prazoIndex]) {
+                                prazo = extrairTextoCompleto(cells[prazoIndex]);
+                            }
+                            
+                            if (subTypeIndex >= 0 && cells[subTypeIndex]) {
+                                sub_tipo = cells[subTypeIndex].textContent.trim();
+                            }
+
+                            if (replyIndex >= 0 && cells[replyIndex]) {
+                                ultima_resposta = (cells[replyIndex].textContent || "").trim();
+                            }
+
+                            if (codigo) itens.push({ codigo, data_criacao, prazo, sub_tipo, ultima_resposta });
+                        }
+                    });
+                    const activeEl = document.querySelector(".imile-pagination-item-active");
+                    const paginaAtiva = activeEl ? (activeEl.textContent || "").trim() : "";
+                    return {
+                        sucesso: true,
+                        itens: itens,
+                        total_linhas: totalLinhas,
+                        primeira_linha: primeiraLinha,
+                        pagina_ativa: paginaAtiva,
+                        create_header: createIndex >= 0 ? headers[createIndex] : null,
+                        reply_header: replyIndex >= 0 ? headers[replyIndex] : null
+                    };
+                } catch(e) {
+                    return { sucesso: false, error: e.message };
+                }
+            }'''
+
+            def _avancar_proxima_pagina(fr, pagina_anterior, primeira_linha_anterior):
+                """Clica no botão '>' (imile-pagination-item-link) se habilitado e aguarda a tabela mudar."""
+                try:
+                    btn_next = fr.locator(
+                        'li.imile-pagination-next:not(.imile-pagination-disabled) button.imile-pagination-item-link, '
+                        'button.imile-pagination-item-link:has(span[aria-label="right"])'
+                    ).first
+                    if btn_next.count() == 0 or not btn_next.is_visible(timeout=2000):
+                        return False
+
+                    desabilitado = btn_next.evaluate("""(btn) => {
+                        if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return true;
+                        const li = btn.closest('li');
+                        if (li && (li.classList.contains('imile-pagination-disabled') || li.getAttribute('aria-disabled') === 'true')) return true;
+                        return false;
+                    }""")
+                    if desabilitado:
+                        return False
+
+                    btn_next.scroll_into_view_if_needed(timeout=2000)
+                    btn_next.click(force=True)
+
+                    # Aguarda até 25s a página ativa ou a 1ª linha da tabela mudar
+                    for _ in range(50):
+                        page.wait_for_timeout(500)
+                        try:
+                            mudou = fr.evaluate(
+                                """({ pagAnt, linhaAnt }) => {
+                                    const act = document.querySelector('.imile-pagination-item-active');
+                                    const pagNow = act ? (act.textContent || '').trim() : '';
+                                    const firstRow = document.querySelector('tbody tr');
+                                    const cells = firstRow ? Array.from(firstRow.querySelectorAll('td')) : [];
+                                    const linhaNow = cells.map(c => (c.textContent || '').trim()).join('|').slice(0, 140);
+                                    if (!linhaNow) return false;
+                                    if (pagAnt && pagNow && pagNow !== pagAnt) return true;
+                                    if (linhaAnt && linhaNow !== linhaAnt) return true;
+                                    return false;
+                                }""",
+                                {"pagAnt": pagina_anterior, "linhaAnt": primeira_linha_anterior},
+                            )
+                            if mudou:
+                                page.wait_for_timeout(1500)
+                                return True
+                        except Exception:
+                            pass
+                    return False
+                except Exception as e_pag:
+                    print(f"[{sigla}] Aviso ao avançar paginação: {e_pag}")
+                    return False
+
             codigos_prazos = []
             total_linhas_lidas_tabela = 0
             coluna_resposta_encontrada = None
-            for index, frame in enumerate(page.frames):
+            MAX_PAGINAS = 10
+
+            # Se ainda não achou o frame da tabela pela caixa de paginação, descobre pelo conteúdo
+            frames_alvo = [frame_tabela] if frame_tabela is not None else list(page.frames)
+            for frame in frames_alvo:
                 try:
-                    if "Ticket" in frame.content() or "ticket" in frame.content() or "Reclama" in frame.content() or "AWB" in frame.content():
-                        res = frame.evaluate(r'''() => {
-                            try {
-                                const itens = [];
-                                const rows = document.querySelectorAll("tbody tr");
-                                const extrairTextoCompleto = (el) => {
-                                    if (!el) return "";
-                                    const txt = (el.textContent || "").trim();
-                                    const directTitle = (el.getAttribute("title") || "").trim();
-                                    const childWithTitle = el.querySelector("[title]");
-                                    const childTitle = childWithTitle ? (childWithTitle.getAttribute("title") || "").trim() : "";
-                                    const melhorTitle = directTitle.length >= childTitle.length ? directTitle : childTitle;
-                                    if (melhorTitle && (txt.endsWith("...") || melhorTitle.length > txt.length)) {
-                                        return melhorTitle;
-                                    }
-                                    return txt;
-                                };
-                                const headers = Array.from(document.querySelectorAll("thead th")).map(h => extrairTextoCompleto(h));
+                    if frame_tabela is None:
+                        conteudo_f = frame.content()
+                        if not any(tok in conteudo_f for tok in ("Ticket", "ticket", "Reclama", "AWB")):
+                            continue
 
-                                const awbIndex = headers.findIndex(h => h.includes("Related AWB") || h.includes("Waybill") || h.includes("AWB"));
-                                const createIndex = headers.findIndex(h => {
-                                    const hl = h.toLowerCase();
-                                    return (
-                                        hl.includes("create time") ||
-                                        hl.includes("creation time") ||
-                                        hl.includes("created time") ||
-                                        hl.includes("criar tempo") ||
-                                        hl.includes("criar te") ||
-                                        hl.includes("hora de cria") ||
-                                        hl.includes("data de cria")
-                                    );
-                                });
-                                const prazoIndex = headers.findIndex(h => h.includes("Deadline Process Time") || h.includes("Prazo"));
-                                const statusIndex = headers.findIndex(h => h.includes("Handling Status") || h.includes("Status") || h.includes("Estado"));
-                                const subTypeIndex = headers.findIndex(h => h.includes("Ticket Sub Type") || h.includes("Sub Type") || h.includes("Subtipo"));
-                                const replyIndex = headers.findIndex(h => {
-                                    const hl = h.toLowerCase();
-                                    return (
-                                        hl.includes("latest reply content") ||
-                                        hl.includes("last reply content") ||
-                                        hl.includes("reply content") ||
-                                        hl.includes("conteúdo da resposta") ||
-                                        hl.includes("conteudo da resposta") ||
-                                        hl.includes("conteúdo da última resposta") ||
-                                        hl.includes("conteudo da ultima resposta") ||
-                                        hl.includes("última resposta") ||
-                                        hl.includes("ultima resposta")
-                                    );
-                                });
+                    paginas_sem_processing = 0
+                    primeiras_linhas_vistas = set()
 
-                                let totalLinhas = 0;
-                                rows.forEach(row => {
-                                    const cells = Array.from(row.querySelectorAll("td"));
-                                    if (!cells || cells.length === 0) return;
-                                    totalLinhas++;
+                    for num_pag in range(1, MAX_PAGINAS + 1):
+                        res = frame.evaluate(JS_EXTRAIR_TABELA)
+                        if not res or not res.get('sucesso'):
+                            if res and res.get('error'):
+                                log(f"⚠️ Erro ao extrair dados no JS (pág {num_pag}): {res.get('error')}")
+                            break
 
-                                    let status = "";
-                                    if (statusIndex >= 0 && cells[statusIndex]) {
-                                        status = cells[statusIndex].textContent.trim();
-                                    }
-                                    if (!status || !status.includes("Processing")) {
-                                        status = cells.some(c => c.textContent.trim().includes("Processing")) ? "Processing" : status;
-                                    }
+                        itens_pag = res.get('itens', [])
+                        linhas_pag = int(res.get('total_linhas', 0) or 0)
+                        pag_ativa = res.get('pagina_ativa') or str(num_pag)
+                        prim_linha = res.get('primeira_linha') or ""
 
-                                    if (status.includes("Processing")) {
-                                        let codigo = "";
-                                        let data_criacao = "";
-                                        let prazo = "N/A";
-                                        let sub_tipo = "N/A";
-                                        let ultima_resposta = "";
+                        if prim_linha and prim_linha in primeiras_linhas_vistas:
+                            print(f"[{sigla}] Página {pag_ativa} repetida, encerrando paginação.")
+                            break
+                        if prim_linha:
+                            primeiras_linhas_vistas.add(prim_linha)
 
-                                        if (awbIndex >= 0 && cells[awbIndex]) {
-                                            codigo = cells[awbIndex].textContent.trim();
-                                        } 
-                                        
-                                        // Fallback robusto se codigo estiver vazio ou apenas espacos
-                                        if (!codigo || codigo.length < 5) {
-                                            const match = cells.map(c => c.textContent.trim()).join(' ').match(/\b\d{13,15}\b/);
-                                            if (match) codigo = match[0];
-                                        }
+                        codigos_prazos.extend(itens_pag)
+                        total_linhas_lidas_tabela += linhas_pag
+                        if num_pag == 1 and res.get('create_header'):
+                            print(f"[{sigla}] Coluna de criação detectada: '{res.get('create_header')}'")
+                        if res.get('reply_header'):
+                            coluna_resposta_encontrada = res.get('reply_header')
 
-                                        if (createIndex >= 0 && cells[createIndex]) {
-                                            data_criacao = extrairTextoCompleto(cells[createIndex]);
-                                        }
+                        print(f"[{sigla}] Página {pag_ativa} lida: {linhas_pag} linha(s), {len(itens_pag)} Processing.")
 
-                                        if (prazoIndex >= 0 && cells[prazoIndex]) {
-                                            prazo = extrairTextoCompleto(cells[prazoIndex]);
-                                        }
-                                        
-                                        if (subTypeIndex >= 0 && cells[subTypeIndex]) {
-                                            sub_tipo = cells[subTypeIndex].textContent.trim();
-                                        }
+                        if len(itens_pag) == 0:
+                            paginas_sem_processing += 1
+                            if paginas_sem_processing >= 2:
+                                print(f"[{sigla}] 2 páginas seguidas sem Processing — encerrando paginação.")
+                                break
+                        else:
+                            paginas_sem_processing = 0
 
-                                        if (replyIndex >= 0 && cells[replyIndex]) {
-                                            ultima_resposta = (cells[replyIndex].textContent || "").trim();
-                                        }
+                        if num_pag < MAX_PAGINAS:
+                            avancou = _avancar_proxima_pagina(frame, pag_ativa, prim_linha)
+                            if not avancou:
+                                break
+                            log(f"Avançou para a página {num_pag + 1}...")
 
-                                        if (codigo) itens.push({ codigo, data_criacao, prazo, sub_tipo, ultima_resposta });
-                                    }
-                                });
-                                return {
-                                    sucesso: true,
-                                    itens: itens,
-                                    total_linhas: totalLinhas,
-                                    create_header: createIndex >= 0 ? headers[createIndex] : null,
-                                    reply_header: replyIndex >= 0 ? headers[replyIndex] : null
-                                };
-                            } catch(e) {
-                                return { sucesso: false, error: e.message };
-                            }
-                        }''')
-                        if res and res.get('sucesso'): 
-                            codigos_prazos.extend(res.get('itens', []))
-                            total_linhas_lidas_tabela += int(res.get('total_linhas', 0) or 0)
-                            if res.get('create_header'):
-                                print(f"[{sigla}] Coluna de criação detectada: '{res.get('create_header')}'")
-                            if res.get('reply_header'):
-                                coluna_resposta_encontrada = res.get('reply_header')
-                        elif res and not res.get('sucesso'):
-                            log(f"⚠️ Erro ao extrair dados no JS: {res.get('error')}")
-                except: continue
+                    if total_linhas_lidas_tabela > 0:
+                        break
+                except Exception:
+                    continue
 
             if coluna_resposta_encontrada:
                 print(f"[{sigla}] Coluna de última resposta detectada: '{coluna_resposta_encontrada}'")
