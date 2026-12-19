@@ -24,6 +24,9 @@ USER_DATA_DIR = r"C:\PerfilBotShopee"
 # False = janela visível para acompanhar o robô | True = invisível (headless)
 MODO_HEADLESS_SHOPEE = False
 
+# Cache em memória da URL ativa de Recebimento do dia (ex: .../singleReceiveNew/RT202612196L4E2)
+_CACHE_URL_RECEBIMENTO = {"data": "", "url": ""}
+
 # ==============================================================
 # EXCEÇÕES DE STATUS (adicione aqui os status que NÃO devem ser
 # recebidos automaticamente na base nem gerar AT)
@@ -598,18 +601,128 @@ def _extrair_info_pedido_spx(page, codigo_rastreio):
     }
 
 
+def _abrir_tela_recebimento(page):
+    """
+    Abre a tela de Tarefa de Recebimento (Entrada -> Recebimento -> singleReceiveNew/RT...).
+    Reutiliza a tarefa RT do dia atual quando ainda estiver aberta e ativa o modo 'Receber por pedido'.
+    """
+    hoje_ymd = datetime.now().strftime("%Y%m%d")
+
+    def _tela_recebimento_pronta():
+        try:
+            url_now = page.url or ""
+            if "singlereceivenew/rt" in url_now.lower():
+                if page.get_by_text(re.compile(r"Receber por pedido|Receive by Order|SPX TN", re.IGNORECASE)).first.is_visible(timeout=800):
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def _registrar_cache_rt():
+        url_now = page.url or ""
+        m_rt = re.search(r"singleReceiveNew/(RT\d{8}[A-Z0-9]+)", url_now, re.IGNORECASE)
+        if m_rt:
+            _CACHE_URL_RECEBIMENTO["data"] = hoje_ymd
+            _CACHE_URL_RECEBIMENTO["url"] = url_now
+
+    # 1. Se já temos uma tarefa RT aberta hoje em cache, tenta ir direto nela (+ F5 se travar)
+    if _CACHE_URL_RECEBIMENTO.get("data") == hoje_ymd and _CACHE_URL_RECEBIMENTO.get("url"):
+        try:
+            page.goto(_CACHE_URL_RECEBIMENTO["url"], wait_until="domcontentloaded")
+            page.wait_for_timeout(1500)
+            if not _tela_recebimento_pronta():
+                page.reload(wait_until="domcontentloaded")
+                page.wait_for_timeout(2500)
+            if _tela_recebimento_pronta():
+                return True
+        except Exception:
+            pass
+
+    # 2. Abre pelo menu lateral oficial do SPX: Entrada -> Recebimento
+    try:
+        if "spx.shopee.com.br" not in (page.url or "").lower():
+            page.goto("https://spx.shopee.com.br/#/orderTracking", wait_until="domcontentloaded")
+            page.wait_for_timeout(2000)
+
+        # Garante que o submenu 'Recebimento' está visível; se não, expande 'Entrada'
+        item_recebimento = page.locator(
+            "aside :text-is('Recebimento'), nav :text-is('Recebimento'), "
+            "[class*='sidebar'] :text-is('Recebimento'), [class*='menu'] :text-is('Recebimento'), "
+            "a:text-is('Recebimento'), span:text-is('Recebimento')"
+        ).first
+        if not item_recebimento.is_visible(timeout=1500):
+            menu_entrada = page.locator(
+                "aside :text-is('Entrada'), nav :text-is('Entrada'), "
+                "[class*='sidebar'] :text-is('Entrada'), [class*='menu'] :text-is('Entrada'), "
+                "span:text-is('Entrada')"
+            ).first
+            menu_entrada.wait_for(state="visible", timeout=15000)
+            menu_entrada.click(force=True)
+            page.wait_for_timeout(800)
+
+        item_recebimento.wait_for(state="visible", timeout=10000)
+        item_recebimento.click(force=True)
+    except Exception as e_menu:
+        print(f"[SPX REC] Aviso ao clicar em Entrada -> Recebimento: {e_menu}", file=sys.stderr, flush=True)
+
+    # Aguarda abrir a tarefa RT (ou clicar em botão de iniciar/criar recebimento individual, caso apareça uma tela intermediária)
+    for tentativa_tela in range(20):
+        page.wait_for_timeout(700)
+        if _tela_recebimento_pronta():
+            _registrar_cache_rt()
+            return True
+
+        # Se já navegou para singleReceiveNew/RT... mas ainda está branco após alguns segundos, dá F5
+        if tentativa_tela == 5 and "singlereceivenew/rt" in (page.url or "").lower():
+            try:
+                print(f"[SPX REC] Dando F5 na tarefa {page.url}...", file=sys.stderr, flush=True)
+                page.reload(wait_until="domcontentloaded")
+            except Exception:
+                pass
+            continue
+
+        # Se caiu numa tela intermediária (lista/botão de criar tarefa individual), clica no botão apropriado
+        if tentativa_tela in (3, 8) and "singlereceivenew/rt" not in (page.url or "").lower():
+            for padrao_btn in (
+                r"Recebimento individual|Individual Receiving",
+                r"Criar tarefa de recebimento|Create Receive Task|Nova tarefa",
+                r"Continuar|Continue|Iniciar|Start",
+            ):
+                try:
+                    btn_ind = page.locator("button, a").filter(has_text=re.compile(padrao_btn, re.IGNORECASE)).first
+                    if btn_ind.count() > 0 and btn_ind.is_visible(timeout=400):
+                        btn_ind.click(force=True)
+                        print(f"[SPX REC] Clicado botão intermediário: {padrao_btn}", file=sys.stderr, flush=True)
+                        break
+                except Exception:
+                    pass
+
+    if _tela_recebimento_pronta():
+        _registrar_cache_rt()
+        return True
+
+    print(f"[SPX REC] Não abriu tarefa de recebimento (url atual={page.url})", file=sys.stderr, flush=True)
+    return False
+
+
 def _receber_pacote_na_base(page, codigo_rastreio):
     """Realiza o Recebimento na Base (Hub Receive) no SPX para o pacote informado."""
-    url_rec = "https://spx.shopee.com.br/#/generalReceiveTaskOps/singleReceiveNew"
-    try:
-        page.goto(url_rec, wait_until="domcontentloaded")
-        page.wait_for_timeout(1200)
-        # Dá F5 (reload) na tela de recebimento para evitar travamento do roteador SPA do SPX
-        page.reload(wait_until="domcontentloaded")
-    except Exception as e_nav:
-        print(f"[SPX REC] Aviso ao abrir/recarregar recebimento: {e_nav}", file=sys.stderr, flush=True)
+    if not _abrir_tela_recebimento(page):
+        return False, "Tela de Recebimento na Base não abriu (Entrada -> Recebimento)."
 
-    # Aguarda qualquer input visível da área principal (fora da sidebar) carregar após o F5
+    # Garante que o modo 'Receber por pedido' está selecionado (e não 'Manifesto / Motorista / Por TO')
+    try:
+        btn_por_pedido = page.locator("button, label, span, div[role='radio'], .ssc-radio-button-wrapper").filter(
+            has_text=re.compile(r"^\s*(Receber por pedido|Receive by Order)\s*$", re.IGNORECASE)
+        ).first
+        if btn_por_pedido.count() > 0 and btn_por_pedido.is_visible(timeout=5000):
+            btn_por_pedido.click(force=True)
+            page.wait_for_timeout(600)
+            print("[SPX REC] Modo 'Receber por pedido' selecionado.", file=sys.stderr, flush=True)
+    except Exception as e_modo:
+        print(f"[SPX REC] Aviso ao selecionar 'Receber por pedido': {e_modo}", file=sys.stderr, flush=True)
+
+    # Aguarda o campo de bipagem 'SPX TN (Número de rastreamento)' ficar visível
     try:
         page.wait_for_function(
             """() => {
@@ -621,11 +734,11 @@ def _receber_pacote_na_base(page, codigo_rastreio):
                     return r.width > 80 && r.height > 18 && r.left >= 200;
                 });
             }""",
-            timeout=25000,
+            timeout=20000,
         )
     except Exception:
         pass
-    page.wait_for_timeout(1000)
+    page.wait_for_timeout(600)
 
     # Inspeciona todos os inputs visíveis na área principal para escolher o campo EXATO de bipagem do pedido (nunca Busca/Peso/Data!)
     info_inputs = page.evaluate(r"""() => {
@@ -694,10 +807,10 @@ def _receber_pacote_na_base(page, codigo_rastreio):
 
     input_rec.press("Enter")
 
-    # Aguarda até 8s confirmando se apareceu erro ou se o código foi recebido na tabela/tela
+    # Aguarda até 10s confirmando se apareceu erro ou se o código entrou na tabela 'Received'
     erro_toast = ""
     recebido_confirmado = False
-    for _ in range(16):
+    for _ in range(20):
         page.wait_for_timeout(500)
         try:
             toast = page.locator(".ssc-toast, .el-message, .ssc-message, .ant-message-notice").filter(
@@ -721,7 +834,6 @@ def _receber_pacote_na_base(page, codigo_rastreio):
         return False, erro_toast
 
     if not recebido_confirmado:
-        # Ainda tenta verificar se apareceu toast de sucesso
         try:
             toast_ok = page.locator(".ssc-toast, .el-message, .ssc-message, .ant-message-notice").filter(
                 has_text=re.compile(r"sucesso|success|recebido|received", re.IGNORECASE)
@@ -732,7 +844,7 @@ def _receber_pacote_na_base(page, codigo_rastreio):
             pass
 
     if not recebido_confirmado:
-        return False, "O pacote não apareceu na lista de recebidos após bipar no SPX (verifique o campo de recebimento)."
+        return False, "O pacote não apareceu na lista de recebidos após bipar no SPX."
 
     return True, "OK"
 
