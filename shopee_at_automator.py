@@ -665,15 +665,20 @@ def _abrir_tela_recebimento(page):
     except Exception as e_menu:
         print(f"[SPX REC] Aviso ao clicar em Entrada -> Recebimento: {e_menu}", file=sys.stderr, flush=True)
 
-    # Aguarda abrir a tarefa RT (ou clicar em botão de iniciar/criar recebimento individual, caso apareça uma tela intermediária)
-    for tentativa_tela in range(20):
+    # Aguarda abrir a tarefa RT (ou clicar em 'Recebimento unitário' assim que aparecer na tela de Recebimento)
+    clicou_unitario = False
+    deu_f5_rt = False
+    for tentativa_tela in range(30):
         page.wait_for_timeout(700)
         if _tela_recebimento_pronta():
             _registrar_cache_rt()
             return True
 
+        url_low = (page.url or "").lower()
+
         # Se já navegou para singleReceiveNew/RT... mas ainda está branco após alguns segundos, dá F5
-        if tentativa_tela == 5 and "singlereceivenew/rt" in (page.url or "").lower():
+        if not deu_f5_rt and tentativa_tela >= 5 and "singlereceivenew/rt" in url_low:
+            deu_f5_rt = True
             try:
                 print(f"[SPX REC] Dando F5 na tarefa {page.url}...", file=sys.stderr, flush=True)
                 page.reload(wait_until="domcontentloaded")
@@ -681,10 +686,11 @@ def _abrir_tela_recebimento(page):
                 pass
             continue
 
-        # Se caiu numa tela intermediária (lista/botão de criar tarefa individual), clica no botão apropriado
-        if tentativa_tela in (3, 8) and "singlereceivenew/rt" not in (page.url or "").lower():
+        # Se está na tela de Recebimento aguardando clicar em 'Recebimento unitário'
+        if not clicou_unitario and "singlereceivenew/rt" not in url_low:
             for padrao_btn in (
-                r"Recebimento individual|Individual Receiving",
+                r"Recebimento\s+unit[áa]rio",
+                r"Single\s+Receiv|Recebimento\s+individual|Individual\s+Receiving",
                 r"Criar tarefa de recebimento|Create Receive Task|Nova tarefa",
                 r"Continuar|Continue|Iniciar|Start",
             ):
@@ -692,7 +698,8 @@ def _abrir_tela_recebimento(page):
                     btn_ind = page.locator("button, a").filter(has_text=re.compile(padrao_btn, re.IGNORECASE)).first
                     if btn_ind.count() > 0 and btn_ind.is_visible(timeout=400):
                         btn_ind.click(force=True)
-                        print(f"[SPX REC] Clicado botão intermediário: {padrao_btn}", file=sys.stderr, flush=True)
+                        clicou_unitario = True
+                        print(f"[SPX REC] Clicado botão '{btn_ind.inner_text().strip()}'!", file=sys.stderr, flush=True)
                         break
                 except Exception:
                     pass
