@@ -3,6 +3,7 @@ import sys
 import io
 import json
 import html
+import hashlib
 import time
 import urllib.parse
 from datetime import datetime, timedelta
@@ -595,16 +596,24 @@ def capturar_fotos_baixa(page, target_f, codigo):
         lista_urls = list(urls_por_chave.values())
         lista_urls.sort(key=lambda u: ordem_tipo.get(classificar_foto_prova(u), 2))
 
+        hashes_vistos = set()
+        contagem_slug = {}
         for idx, url in enumerate(lista_urls, start=1):
             conteudo = _baixar_bytes_imagem(url, page=page)
             if conteudo:
+                h_img = hashlib.md5(conteudo).hexdigest()
+                if h_img in hashes_vistos:
+                    continue
+                hashes_vistos.add(h_img)
                 tipo = classificar_foto_prova(url)
                 ext = "jpg" if ".jpg" in url.lower() or ".jpeg" in url.lower() else "png"
-                slug = "assinatura" if tipo == "Assinatura" else ("baixa" if tipo == "Foto da Baixa" else f"prova_{idx}")
+                slug_base = "assinatura" if tipo == "Assinatura" else ("baixa" if tipo == "Foto da Baixa" else f"prova_{idx}")
+                contagem_slug[slug_base] = contagem_slug.get(slug_base, 0) + 1
+                sufixo = "" if contagem_slug[slug_base] == 1 else f"_{contagem_slug[slug_base]}"
                 fotos_baixadas.append({
                     "tipo": tipo,
                     "bytes": conteudo,
-                    "filename": f"{codigo}_{slug}.{ext}",
+                    "filename": f"{codigo}_{slug_base}{sufixo}.{ext}",
                 })
 
         if fotos_baixadas:
@@ -1140,23 +1149,29 @@ def rodar_automacao_acareacao(sigla, usuario, senha, bot=None, chat_id=None, mod
 
                     let totalLinhas = 0;
                     let primeiraLinha = "";
+                    const ehProcessing = (s) => /processing|em processamento/i.test(String(s || ""));
                     rows.forEach(row => {
+                        if (row.classList.contains("imile-table-measure-row") || row.classList.contains("ant-table-measure-row") || row.getAttribute("aria-hidden") === "true") {
+                            return;
+                        }
                         const cells = Array.from(row.querySelectorAll("td"));
                         if (!cells || cells.length === 0) return;
+                        const textoLinha = cells.map(c => (c.textContent || "").trim()).filter(Boolean).join("|");
+                        if (!textoLinha) return;
                         totalLinhas++;
                         if (!primeiraLinha) {
-                            primeiraLinha = cells.map(c => (c.textContent || "").trim()).join("|").slice(0, 140);
+                            primeiraLinha = textoLinha.slice(0, 140);
                         }
 
                         let status = "";
                         if (statusIndex >= 0 && cells[statusIndex]) {
                             status = cells[statusIndex].textContent.trim();
                         }
-                        if (!status || !status.includes("Processing")) {
-                            status = cells.some(c => c.textContent.trim().includes("Processing")) ? "Processing" : status;
+                        if (!ehProcessing(status)) {
+                            status = cells.some(c => ehProcessing(c.textContent)) ? "Processing" : status;
                         }
 
-                        if (status.includes("Processing")) {
+                        if (ehProcessing(status)) {
                             let codigo = "";
                             let data_criacao = "";
                             let prazo = "N/A";
@@ -1209,7 +1224,7 @@ def rodar_automacao_acareacao(sigla, usuario, senha, bot=None, chat_id=None, mod
             }'''
 
             def _avancar_proxima_pagina(fr, pagina_anterior, primeira_linha_anterior):
-                """Clica no botão '>' (imile-pagination-item-link) se habilitado e aguarda a tabela mudar."""
+                """Clica no botão '>' (imile-pagination-item-link) se habilitado e aguarda as LINHAS REAIS da tabela mudarem."""
                 try:
                     btn_next = fr.locator(
                         'li.imile-pagination-next:not(.imile-pagination-disabled) button.imile-pagination-item-link, '
@@ -1230,26 +1245,33 @@ def rodar_automacao_acareacao(sigla, usuario, senha, bot=None, chat_id=None, mod
                     btn_next.scroll_into_view_if_needed(timeout=2000)
                     btn_next.click(force=True)
 
-                    # Aguarda até 25s a página ativa ou a 1ª linha da tabela mudar
-                    for _ in range(50):
+                    # Aguarda até 35s o spinner sumir E a 1ª linha real de dados da tabela mudar
+                    # (NÃO basta o número da página ativa mudar, pois o Ant Design troca o número antes da API retornar as linhas!)
+                    for _ in range(70):
                         page.wait_for_timeout(500)
                         try:
                             mudou = fr.evaluate(
-                                """({ pagAnt, linhaAnt }) => {
-                                    const act = document.querySelector('.imile-pagination-item-active');
-                                    const pagNow = act ? (act.textContent || '').trim() : '';
-                                    const firstRow = document.querySelector('tbody tr');
-                                    const cells = firstRow ? Array.from(firstRow.querySelectorAll('td')) : [];
-                                    const linhaNow = cells.map(c => (c.textContent || '').trim()).join('|').slice(0, 140);
+                                """({ linhaAnt }) => {
+                                    const spinning = Boolean(document.querySelector('.imile-spin-spinning, .ant-spin-spinning'));
+                                    if (spinning) return false;
+                                    const rows = Array.from(document.querySelectorAll('tbody tr'));
+                                    let linhaNow = '';
+                                    for (const row of rows) {
+                                        if (row.classList.contains('imile-table-measure-row') || row.classList.contains('ant-table-measure-row') || row.getAttribute('aria-hidden') === 'true') continue;
+                                        const cells = Array.from(row.querySelectorAll('td'));
+                                        const txt = cells.map(c => (c.textContent || '').trim()).filter(Boolean).join('|');
+                                        if (txt) {
+                                            linhaNow = txt.slice(0, 140);
+                                            break;
+                                        }
+                                    }
                                     if (!linhaNow) return false;
-                                    if (pagAnt && pagNow && pagNow !== pagAnt) return true;
-                                    if (linhaAnt && linhaNow !== linhaAnt) return true;
-                                    return false;
+                                    return Boolean(linhaAnt && linhaNow !== linhaAnt);
                                 }""",
-                                {"pagAnt": pagina_anterior, "linhaAnt": primeira_linha_anterior},
+                                {"linhaAnt": primeira_linha_anterior},
                             )
                             if mudou:
-                                page.wait_for_timeout(1500)
+                                page.wait_for_timeout(2000)
                                 return True
                         except Exception:
                             pass
@@ -1304,8 +1326,8 @@ def rodar_automacao_acareacao(sigla, usuario, senha, bot=None, chat_id=None, mod
 
                         if len(itens_pag) == 0:
                             paginas_sem_processing += 1
-                            if paginas_sem_processing >= 2:
-                                print(f"[{sigla}] 2 páginas seguidas sem Processing — encerrando paginação.")
+                            if paginas_sem_processing >= 3:
+                                print(f"[{sigla}] 3 páginas seguidas sem Processing — encerrando paginação.")
                                 break
                         else:
                             paginas_sem_processing = 0
