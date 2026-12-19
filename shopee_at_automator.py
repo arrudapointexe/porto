@@ -27,6 +27,10 @@ MODO_HEADLESS_SHOPEE = False
 # Cache em memória da URL ativa de Recebimento do dia (ex: .../singleReceiveNew/RT202612196L4E2)
 _CACHE_URL_RECEBIMENTO = {"data": "", "url": ""}
 
+# Cache de ATs criadas recentemente (evita duplicar recebimento/AT se o mesmo BR for reenviado em até 5 min)
+_CACHE_ATS_RECENTES = {}  # codigo_br -> {"at": "AT...", "ts": float}
+JANELA_DEDUP_AT_SEGUNDOS = 300
+
 # ==============================================================
 # EXCEÇÕES DE STATUS (adicione aqui os status que NÃO devem ser
 # recebidos automaticamente na base nem gerar AT)
@@ -812,12 +816,19 @@ def _receber_pacote_na_base(page, codigo_rastreio):
     except Exception:
         pass
 
+    # Conta quantas vezes o código já aparece na tabela 'Received' antes de bipar (evita falso positivo se já foi bipado hoje)
+    qtd_antes = 0
+    try:
+        qtd_antes = page.locator(f"td:has-text('{codigo_rastreio}'), tr:has-text('{codigo_rastreio}'), div.cell:has-text('{codigo_rastreio}')").count()
+    except Exception:
+        pass
+
     input_rec.press("Enter")
 
-    # Aguarda até 10s confirmando se apareceu erro ou se o código entrou na tabela 'Received'
+    # Aguarda até 10s confirmando se apareceu erro ou se entrou uma NOVA linha do código na tabela 'Received'
     erro_toast = ""
     recebido_confirmado = False
-    for _ in range(20):
+    for iter_rec in range(20):
         page.wait_for_timeout(500)
         try:
             toast = page.locator(".ssc-toast, .el-message, .ssc-message, .ant-message-notice").filter(
@@ -830,11 +841,16 @@ def _receber_pacote_na_base(page, codigo_rastreio):
         except Exception:
             pass
         try:
-            if page.locator(f"td:has-text('{codigo_rastreio}'), tr:has-text('{codigo_rastreio}'), div.cell:has-text('{codigo_rastreio}')").count() > 0:
+            qtd_agora = page.locator(f"td:has-text('{codigo_rastreio}'), tr:has-text('{codigo_rastreio}'), div.cell:has-text('{codigo_rastreio}')").count()
+            if qtd_agora > qtd_antes:
                 recebido_confirmado = True
                 break
         except Exception:
             pass
+        # Se já existia na lista de hoje e após 3s não deu nenhum erro, considera recebido
+        if qtd_antes > 0 and iter_rec >= 6:
+            recebido_confirmado = True
+            break
 
     if erro_toast:
         print(f"[SPX REC] Erro retornado pelo SPX ao receber {codigo_rastreio}: {erro_toast}", file=sys.stderr, flush=True)
@@ -868,14 +884,19 @@ def _criar_at_para_codigos(page, codigos_elegiveis):
         return None, aceitos, erros
 
     page.goto("https://spx.shopee.com.br/#/delivery-assignment/list", wait_until="domcontentloaded")
+    page.wait_for_timeout(1200)
 
     btn_criar_at = page.locator("button", has_text=re.compile(r"Criar tarefa de atribuição|Create Assignment Task", re.IGNORECASE)).first
     btn_criar_at.wait_for(state="visible", timeout=40000)
     btn_criar_at.click()
     page.wait_for_timeout(1500)
 
-    btn_enviar = page.locator("button.ssc-react-button-primary, button.ssc-btn-type-primary").filter(
-        has_text=re.compile(r"Enviar|Submit|Confirmar", re.IGNORECASE)
+    # Prioriza o botão Enviar/Confirmar dentro do modal aberto por "Criar tarefa de atribuição"
+    btn_enviar = page.locator(
+        ".ssc-dialog button, .ssc-modal button, .el-dialog button, [role='dialog'] button, "
+        "button.ssc-react-button-primary, button.ssc-btn-type-primary"
+    ).filter(
+        has_text=re.compile(r"^\s*(Enviar|Submit|Confirmar|Confirm)\s*$", re.IGNORECASE)
     ).last
     btn_enviar.wait_for(state="visible", timeout=20000)
     btn_enviar.click(force=True)
@@ -1035,8 +1056,24 @@ def _executar_lote_na_pagina(page, codigos_validos):
     resultados = {}
     elegiveis_at = []
     origem_elegivel = {}
+    agora = time.time()
+
+    # Limpa entradas expiradas do cache de ATs recentes
+    for cod_k in list(_CACHE_ATS_RECENTES.keys()):
+        if (agora - _CACHE_ATS_RECENTES[cod_k]["ts"]) > JANELA_DEDUP_AT_SEGUNDOS:
+            _CACHE_ATS_RECENTES.pop(cod_k, None)
 
     for codigo in codigos_validos:
+        # Se acabamos de criar uma AT para este mesmo pacote nos últimos 5 minutos (ex: foto reenviada/HD), reutiliza sem duplicar!
+        cached_at = _CACHE_ATS_RECENTES.get(codigo)
+        if cached_at and cached_at.get("at"):
+            print(f"[SPX] {codigo}: AT recente em cache ({cached_at['at']}), evitando duplicação.", file=sys.stderr, flush=True)
+            resultados[codigo] = {
+                "ok": True,
+                "linha": cached_at["at"],
+            }
+            continue
+
         info = _extrair_info_pedido_spx(page, codigo)
 
         if not info.get("logado", True):
@@ -1109,6 +1146,7 @@ def _executar_lote_na_pagina(page, codigos_validos):
         for codigo in elegiveis_at:
             if codigo in aceitos:
                 if at_code:
+                    _CACHE_ATS_RECENTES[codigo] = {"at": at_code, "ts": time.time()}
                     resultados[codigo] = {
                         "ok": True,
                         "na_at": True,

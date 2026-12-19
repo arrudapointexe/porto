@@ -19,7 +19,7 @@ const NUMEROS_TESTE_PVD = ['5531971463005', '553171463005'];
 // Grupos liberados para o robô de AT (os demais ficam comentados até liberar)
 const GRUPOS_PERMITIDOS = [
     '120363431581631440@g.us',
-    // '120363400595483358@g.us',
+    '120363400595483358@g.us',
     '120363142128658382@g.us',
 ];
 
@@ -85,6 +85,7 @@ process.on('SIGTERM', () => { encerrarShopeeWorker(); process.exit(0); });
 const recentMediaByKey = {};    // key -> [{ msgObj, time }]
 const pendingAlbumsByKey = {};  // key -> { chatId, replyToMsgId, mediaMsgs: [], extraCodes: Set, timer }
 const sentByBotIds = new Set(); // evita loop em mensagens enviadas pelo próprio bot
+const processedMsgIds = new Set(); // evita processar a mesma mensagem 2x (ex: reemissão HD do WhatsApp)
 const resolvedDestinoCache = new Map(); // cache de destino resolvido (ex: 5531971463005@c.us -> 278842648350765@lid)
 let meuProprioLid = null; // LID oficial da conta conectada (ex: 278842648350765@lid)
 const processingQueue = [];
@@ -159,6 +160,9 @@ function limparFotosAntigas(key) {
 
 function enfileirarLote(client, chatId, replyToMsgId, mediaMsgs, extraCodes = []) {
     processingQueue.push({ client, chatId, replyToMsgId, mediaMsgs, extraCodes });
+    if (isProcessingQueue) {
+        console.log(`⏳ [FILA] Lote de ${chatId} enfileirado (posição ${processingQueue.length}) — aguardando lote atual terminar sem sobrepor...`);
+    }
     processarFila();
 }
 
@@ -440,6 +444,14 @@ function start(client) {
         try {
             const msgIdStr = typeof msg.id === 'string' ? msg.id : (msg.id && msg.id._serialized ? msg.id._serialized : '');
             if (msgIdStr && sentByBotIds.has(msgIdStr)) return;
+            if (msgIdStr && processedMsgIds.has(msgIdStr)) return;
+            if (msgIdStr) {
+                processedMsgIds.add(msgIdStr);
+                if (processedMsgIds.size > 2000) {
+                    const primeiro = processedMsgIds.values().next().value;
+                    if (primeiro) processedMsgIds.delete(primeiro);
+                }
+            }
 
             const chatId = obterChatDestino(msg);
             if (!chatAutorizado(msg, chatId)) return;
