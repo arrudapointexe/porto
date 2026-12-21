@@ -381,29 +381,44 @@ function agendarAlbum(client, key, chatId, mediaMsg, replyToMsgId, extraCodes = 
 // ==============================================================
 // INICIALIZAÇÃO WPPCONNECT + EXPRESS
 // ==============================================================
-wppconnect.create({
-    session: 'whatsapp_bot',
-    headless: true,
-    logQR: true,
-    autoClose: 0,
-    puppeteerOptions: {
-        executablePath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+function iniciarWpp(jaLimpouSessao = false) {
+    wppconnect.create({
+        session: 'whatsapp_bot',
         headless: true,
-        args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-gpu', '--disable-dev-shm-usage'],
-    },
-    catchQR: (base64Qr, asciiQR) => {
-        console.log(asciiQR);
-        console.log('📱 Escaneie o QR Code acima (ou abra whatsapp_bot/qrcode.png) com seu WhatsApp!');
-        try {
-            const b64 = String(base64Qr || '').replace(/^data:image\/png;base64,/, '');
-            if (b64) fs.writeFileSync(path.join(__dirname, 'qrcode.png'), b64, 'base64');
-        } catch (_) { }
-    },
-}).then((client) => {
-    start(client);
-    startExpress(client);
-    iniciarShopeeWorker();
-}).catch((error) => console.log('❌ Falha ao iniciar WppConnect:', error));
+        logQR: true,
+        autoClose: 0,
+        puppeteerOptions: {
+            executablePath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+            headless: true,
+            args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-gpu', '--disable-dev-shm-usage'],
+        },
+        catchQR: (base64Qr, asciiQR) => {
+            console.log(asciiQR);
+            console.log('📱 Escaneie o QR Code acima (ou abra whatsapp_bot/qrcode.png) com seu WhatsApp!');
+            try {
+                const b64 = String(base64Qr || '').replace(/^data:image\/png;base64,/, '');
+                if (b64) fs.writeFileSync(path.join(__dirname, 'qrcode.png'), b64, 'base64');
+            } catch (_) { }
+        },
+    }).then((client) => {
+        start(client);
+        startExpress(client);
+        iniciarShopeeWorker();
+    }).catch((error) => {
+        const msgErr = String(error && error.message ? error.message : error);
+        if (!jaLimpouSessao && /Phone not connected|Not Logged|Session Unpaired/i.test(msgErr)) {
+            console.warn('⚠️ Sessão antiga do WhatsApp foi desconectada no celular. Limpando tokens e gerando novo QR Code...');
+            try {
+                fs.rmSync(path.join(__dirname, 'tokens', 'whatsapp_bot'), { recursive: true, force: true });
+            } catch (_) { }
+            setTimeout(() => iniciarWpp(true), 1500);
+            return;
+        }
+        console.log('❌ Falha ao iniciar WppConnect:', error);
+    });
+}
+
+iniciarWpp();
 
 function start(client) {
     console.log('✅ Robô do WhatsApp conectado e ouvindo mensagens!');
