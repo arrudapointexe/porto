@@ -33,7 +33,7 @@ const JANELA_FOTOS_RECENTES_MS = 120000;
 const REGEX_GATILHO_AT = /(?:^|[\s\n])(#?at|teste_at|confer[a-zà-ÿ]*)(?:$|[\s\n.,!?:;-])/i;
 
 // Prefixo das próprias respostas do bot (evita loop infinito ao testar no próprio privado)
-const REGEX_RESPOSTA_BOT = /^(AT20\d{6}[A-Z0-9]{2,16}$|📦 \*Verificação Shopee|✅ `BR|🚚 `BR|↩️ `BR|⚠️ `BR|⛔ `BR|❌ \*Foto|❌ Erro no robô|🔒 \*Sessão da Shopee|🚨 \*Acareação|✍️ Assinatura —|📸 Foto da Baixa —|📸 Comprovante —)/;
+const REGEX_RESPOSTA_BOT = /^(AT20\d{6}[A-Z0-9]{2,16}$|📦 \*Verificação Shopee|✅ `BR|🚚 `BR|↩️ `BR|⚠️ `BR|⛔ `BR|❌ \*Foto|❌ Erro no robô|🔒 \*Sessão da Shopee|🚨 \*Acareação|✍️ Assinatura —|📸 Foto da Baixa —|📸 Comprovante —|🌡️ \*TERMÔMETRO|🟧 \*Shopee Em Rota)/;
 
 const PYTHON_PATH = 'C:\\bots\\venv\\Scripts\\python.exe';
 const SCRIPT_PATH = 'C:\\bots\\shopee_at_automator.py';
@@ -270,11 +270,16 @@ async function executarLotePython({ client, chatId, replyToMsgId, mediaMsgs, ext
         let output = '';
         let usouWorker = false;
 
+        const primeiroRemetente = (mediaMsgs && mediaMsgs[0] && (mediaMsgs[0].notifyName || mediaMsgs[0].sender?.pushname || mediaMsgs[0].sender?.name || mediaMsgs[0].author || mediaMsgs[0].from)) || '';
         try {
             const respWorker = await fetch(`${SHOPEE_WORKER_URL}/processar`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ entradas: argumentos }),
+                body: JSON.stringify({
+                    entradas: argumentos,
+                    chatId: String(chatId || ''),
+                    remetente: String(primeiroRemetente || ''),
+                }),
                 signal: AbortSignal.timeout(310000),
             });
             if (respWorker.ok) {

@@ -952,6 +952,11 @@ def main():
         arquivo_consolidado_final = MAPA_ARQUIVOS_LATENCIA.get(primeira_sigla)
         if arquivo_consolidado_final:
              consolidar_calcular_e_salvar(lista_dataframes, arquivo_consolidado_final)
+             try:
+                 from termometro_operacao import registrar_snapshot_imile
+                 registrar_snapshot_imile(arquivo_consolidado_final)
+             except Exception as e_snap:
+                 print(f"WARN: Falha ao gravar snapshot do termômetro iMile: {e_snap}")
 
     print("\n======================================================")
     print("✅ Processo concluído para todas as bases.")

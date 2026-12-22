@@ -1,0 +1,327 @@
+import json
+import os
+from datetime import datetime
+
+import pandas as pd
+
+from operacao_db import carregar_snapshots_dia, salvar_snapshot_motoristas
+
+DIRETORIO_BASE = os.path.dirname(os.path.abspath(__file__))
+ARQUIVO_IMILE = os.path.join(DIRETORIO_BASE, "latencia_consolidada.xlsx")
+
+STATUS_ROTA_IMILE = {
+    "out for delivery",
+    "em rota de entrega",
+    "delivering",
+    "driver inventory",
+    "assign da",
+    "assigned",
+    "atribuido",
+    "atribuído",
+}
+
+
+def _normalizar_motorista(nome):
+    s = str(nome or "").strip()
+    if not s or s.lower() in {"nan", "none", "-", "(vazio)", "(sem motorista)"}:
+        return "(Sem Motorista)"
+    return s
+
+
+def _extrair_registros_imile(df_imile):
+    if df_imile is None or df_imile.empty:
+        return []
+
+    df = df_imile.copy()
+    df.columns = df.columns.astype(str).str.strip()
+
+    if "Type" in df.columns:
+        df = df[df["Type"].astype(str).str.upper() != "CLOSED"]
+
+    col_awb = next((c for c in df.columns if "waybill" in c.lower() and "status" not in c.lower()), None)
+    col_mot = next((c for c in df.columns if "driver name" in c.lower() or c.lower() == "motorista"), None)
+    col_status = next((c for c in df.columns if "last scan type" in c.lower()), None) or next(
+        (c for c in df.columns if "waybill status" in c.lower()), None
+    )
+    col_base = next((c for c in df.columns if c.lower() == "base"), None)
+
+    if not col_awb:
+        return []
+
+    df["_awb"] = df[col_awb].astype(str).str.strip()
+    df["_mot"] = df[col_mot].apply(_normalizar_motorista) if col_mot else "(Sem Motorista)"
+    df["_base"] = df[col_base].astype(str).str.strip().str.upper() if col_base else "IMILE"
+    df["_st"] = df[col_status].astype(str).str.strip().str.lower() if col_status else ""
+    df["_em_rota"] = df["_st"].isin(STATUS_ROTA_IMILE) & (df["_mot"] != "(Sem Motorista)")
+
+    registros = []
+    for (base, mot), grp in df.groupby(["_base", "_mot"]):
+        awbs_rota = grp.loc[grp["_em_rota"], "_awb"].dropna().astype(str).tolist()
+        total_piso = int((~grp["_em_rota"]).sum())
+        if len(awbs_rota) == 0 and total_piso == 0:
+            continue
+        registros.append({
+            "base": base,
+            "motorista": mot,
+            "total_em_rota": len(awbs_rota),
+            "total_piso": total_piso,
+            "awbs_rota": awbs_rota,
+        })
+    return registros
+
+
+def _extrair_registros_shopee(df_shopee):
+    if df_shopee is None or df_shopee.empty:
+        return []
+
+    df = df_shopee.copy()
+    if "Tracking Number" not in df.columns or "Status" not in df.columns:
+        return []
+
+    df["_awb"] = df["Tracking Number"].astype(str).str.strip()
+    df["_mot"] = df["Motorista"].apply(_normalizar_motorista) if "Motorista" in df.columns else "(Sem Motorista)"
+    df["_base"] = df["Base"].astype(str).str.strip().str.upper() if "Base" in df.columns else "XPT-JML"
+    df["_em_rota"] = (df["Status"].astype(str).str.strip() == "Em Rota") & (df["_mot"] != "(Sem Motorista)")
+
+    registros = []
+    for (base, mot), grp in df.groupby(["_base", "_mot"]):
+        awbs_rota = grp.loc[grp["_em_rota"], "_awb"].dropna().astype(str).tolist()
+        total_piso = int((~grp["_em_rota"]).sum())
+        if len(awbs_rota) == 0 and total_piso == 0:
+            continue
+        registros.append({
+            "base": base,
+            "motorista": mot,
+            "total_em_rota": len(awbs_rota),
+            "total_piso": total_piso,
+            "awbs_rota": awbs_rota,
+        })
+    return registros
+
+
+def registrar_snapshot_imile(caminho_excel=ARQUIVO_IMILE):
+    if not os.path.exists(caminho_excel):
+        return None
+    try:
+        df = pd.read_excel(caminho_excel, dtype=str)
+        regs = _extrair_registros_imile(df)
+        return salvar_snapshot_motoristas("imile", regs)
+    except Exception as e:
+        print(f"[TERMOMETRO] Aviso ao gravar snapshot iMile: {e}")
+        return None
+
+
+def registrar_snapshot_shopee(df_shopee):
+    if df_shopee is None or df_shopee.empty:
+        return None
+    try:
+        regs = _extrair_registros_shopee(df_shopee)
+        return salvar_snapshot_motoristas("shopee", regs)
+    except Exception as e:
+        print(f"[TERMOMETRO] Aviso ao gravar snapshot Shopee: {e}")
+        return None
+
+
+def _agrupar_snapshots_por_horario(linhas):
+    por_ts = {}
+    for row in linhas:
+        ts = row["data_hora"]
+        por_ts.setdefault(ts, []).append(row)
+    horarios = sorted(por_ts.keys())
+    return horarios, por_ts
+
+
+def _mapa_awbs_por_motorista(linhas_ts):
+    mapa = {}
+    total_rota = 0
+    total_piso = 0
+    for r in linhas_ts:
+        mot = r["motorista"]
+        total_rota += int(r["total_em_rota"] or 0)
+        total_piso += int(r["total_piso"] or 0)
+        try:
+            awbs = set(json.loads(r.get("awbs_rota_json") or "[]"))
+        except Exception:
+            awbs = set()
+        if mot != "(Sem Motorista)" and awbs:
+            mapa.setdefault(mot, set()).update(awbs)
+    return mapa, total_rota, total_piso
+
+
+def analisar_termometro(operacao, base=None, data_dia=None, min_pacotes_travado=10, minutos_travado=95):
+    """
+    Calcula o Termômetro de Produtividade & Alerta de Motorista Travado para a operação ('imile' ou 'shopee').
+    Retorna dict estruturado com ritmo/hora, entregas estimadas no dia, top acelerando e motoristas travados.
+    """
+    linhas = carregar_snapshots_dia(operacao, data_dia=data_dia, base=base)
+    horarios, por_ts = _agrupar_snapshots_por_horario(linhas)
+
+    if not horarios:
+        return {
+            "tem_dados": False,
+            "operacao": operacao,
+            "base": base or "GERAL",
+            "hora_atual": datetime.now().strftime("%H:%M"),
+            "em_rota_atual": 0,
+            "piso_atual": 0,
+            "entregas_dia": 0,
+            "entregas_ultima_hora": 0,
+            "ritmo_hora": 0.0,
+            "pct_entregue": 0.0,
+            "top_motoristas": [],
+            "travados": [],
+            "serie_horaria": [],
+        }
+
+    ts_atual = horarios[-1]
+    dt_atual = datetime.strptime(ts_atual, "%Y-%m-%d %H:%M:%S")
+    mapa_atual, rota_atual, piso_atual = _mapa_awbs_por_motorista(por_ts[ts_atual])
+
+    # Série temporal para gráfico da Torre de Controle
+    serie_horaria = []
+    entregas_acumuladas_por_mot = {}
+    awbs_vistos_dia = set()
+    prev_mapa = None
+    for ts in horarios:
+        m_ts, r_ts, p_ts = _mapa_awbs_por_motorista(por_ts[ts])
+        for awb_set in m_ts.values():
+            awbs_vistos_dia.update(awb_set)
+        if prev_mapa is not None:
+            todos_ativos_agora = set().union(*m_ts.values()) if m_ts else set()
+            for mot, awbs_ant in prev_mapa.items():
+                baixados = awbs_ant - todos_ativos_agora
+                if baixados:
+                    entregas_acumuladas_por_mot[mot] = entregas_acumuladas_por_mot.get(mot, 0) + len(baixados)
+        prev_mapa = m_ts
+        serie_horaria.append({
+            "hora": ts[11:16],
+            "data_hora": ts,
+            "em_rota": r_ts,
+            "piso": p_ts,
+        })
+
+    ativos_agora_todos = set().union(*mapa_atual.values()) if mapa_atual else set()
+    entregas_dia = len(awbs_vistos_dia - ativos_agora_todos)
+    total_universo = len(awbs_vistos_dia)
+    pct_entregue = round((entregas_dia / total_universo) * 100, 1) if total_universo > 0 else 0.0
+
+    # Seleciona snapshot de ~1h atrás (entre 40 e 90 min, ou o mais próximo de 60 min)
+    ts_1h = None
+    melhor_diff_1h = 999999
+    for ts in horarios[:-1]:
+        dt_c = datetime.strptime(ts, "%Y-%m-%d %H:%M:%S")
+        mins = (dt_atual - dt_c).total_seconds() / 60.0
+        if mins >= 25:
+            diff = abs(mins - 60.0)
+            if diff < melhor_diff_1h:
+                melhor_diff_1h = diff
+                ts_1h = ts
+
+    entregas_ultima_hora = 0
+    ritmo_hora = 0.0
+    ganhos_1h = []
+    if ts_1h:
+        dt_1h = datetime.strptime(ts_1h, "%Y-%m-%d %H:%M:%S")
+        horas_decorridas = max(0.25, (dt_atual - dt_1h).total_seconds() / 3600.0)
+        mapa_1h, _, _ = _mapa_awbs_por_motorista(por_ts[ts_1h])
+        for mot, awbs_1h in mapa_1h.items():
+            baixados_1h = len(awbs_1h - ativos_agora_todos)
+            if baixados_1h > 0:
+                entregas_ultima_hora += baixados_1h
+                restantes = len(mapa_atual.get(mot, set()))
+                ganhos_1h.append({"motorista": mot, "entregas_1h": baixados_1h, "restantes": restantes})
+        ritmo_hora = round(entregas_ultima_hora / horas_decorridas, 1)
+        ganhos_1h.sort(key=lambda x: (-x["entregas_1h"], x["restantes"]))
+
+    # Seleciona snapshot de ~2h atrás (>= minutos_travado) para detectar motoristas TRAVADOS
+    ts_2h = None
+    melhor_diff_2h = 999999
+    for ts in horarios[:-1]:
+        dt_c = datetime.strptime(ts, "%Y-%m-%d %H:%M:%S")
+        mins = (dt_atual - dt_c).total_seconds() / 60.0
+        if mins >= minutos_travado:
+            diff = abs(mins - 120.0)
+            if diff < melhor_diff_2h:
+                melhor_diff_2h = diff
+                ts_2h = ts
+
+    travados = []
+    if ts_2h:
+        dt_2h = datetime.strptime(ts_2h, "%Y-%m-%d %H:%M:%S")
+        horas_parado = round((dt_atual - dt_2h).total_seconds() / 3600.0, 1)
+        mapa_2h, _, _ = _mapa_awbs_por_motorista(por_ts[ts_2h])
+        for mot, awbs_now in mapa_atual.items():
+            if len(awbs_now) < min_pacotes_travado:
+                continue
+            awbs_antes = mapa_2h.get(mot)
+            if not awbs_antes or len(awbs_antes) < min_pacotes_travado:
+                continue
+            baixados_janela = len(awbs_antes - ativos_agora_todos)
+            if baixados_janela == 0:
+                travados.append({
+                    "motorista": mot,
+                    "restantes": len(awbs_now),
+                    "horas_sem_baixa": horas_parado,
+                })
+        travados.sort(key=lambda x: -x["restantes"])
+
+    top_dia = [
+        {
+            "motorista": mot,
+            "entregas_dia": qtd,
+            "restantes": len(mapa_atual.get(mot, set())),
+        }
+        for mot, qtd in sorted(entregas_acumuladas_por_mot.items(), key=lambda x: -x[1])[:10]
+    ]
+
+    return {
+        "tem_dados": True,
+        "operacao": operacao,
+        "base": base or "GERAL",
+        "hora_atual": dt_atual.strftime("%H:%M"),
+        "qtd_snapshots": len(horarios),
+        "em_rota_atual": rota_atual,
+        "piso_atual": piso_atual,
+        "entregas_dia": entregas_dia,
+        "entregas_ultima_hora": entregas_ultima_hora,
+        "ritmo_hora": ritmo_hora,
+        "pct_entregue": pct_entregue,
+        "top_1h": ganhos_1h[:5],
+        "top_motoristas": top_dia[:5],
+        "travados": travados,
+        "serie_horaria": serie_horaria,
+    }
+
+
+def formatar_termometro_whatsapp(analise, titulo):
+    """Formata mensagem concisa do Termômetro para acompanhar os prints de Aging/Em Rota no WhatsApp."""
+    if not analise or not analise.get("tem_dados"):
+        return f"🌡️ *TERMÔMETRO {titulo}*\nColetando 1º snapshot do dia para calcular ritmo..."
+
+    linhas = [
+        f"🌡️ *TERMÔMETRO {titulo}* ({analise['hora_atual']})",
+        f"🚚 Em Rota: *{analise['em_rota_atual']}* | 📦 Piso: *{analise['piso_atual']}*",
+    ]
+
+    if analise.get("qtd_snapshots", 0) >= 2:
+        linhas.append(
+            f"✅ Baixas hoje: *{analise['entregas_dia']}* ({analise['pct_entregue']}%) | ⚡ Ritmo: *{analise['ritmo_hora']} pct/h*"
+        )
+        if analise.get("top_1h"):
+            top_txt = ", ".join(
+                f"{m['motorista'].split(' ')[0].title()} (+{m['entregas_1h']})"
+                for m in analise["top_1h"][:3]
+            )
+            linhas.append(f"🚀 Acelerando (últ. 1h): {top_txt}")
+
+        if analise.get("travados"):
+            linhas.append("")
+            linhas.append("🚨 *MOTORISTAS TRAVADOS (0 baixas há ≥2h):*")
+            for t in analise["travados"][:6]:
+                linhas.append(f"• {t['motorista']} — *{t['restantes']}* pcts ({t['horas_sem_baixa']}h sem baixa)")
+        else:
+            linhas.append("🟢 Nenhum motorista travado (≥10 pcts sem baixa há 2h).")
+    else:
+        linhas.append("⏳ _1º registro do dia salvo — ritmo e alertas de travados aparecem a partir da próxima hora._")
+
+    return "\n".join(linhas)

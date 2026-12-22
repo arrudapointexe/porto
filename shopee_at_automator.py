@@ -19,6 +19,7 @@ import cv2
 import zxingcpp
 from playwright.sync_api import sync_playwright
 from imile_utils import sessao_shopee
+from operacao_db import registrar_evento_at_bot
 
 USER_DATA_DIR = r"C:\PerfilBotShopee"
 # False = janela visível para acompanhar o robô | True = invisível (headless)
@@ -1052,10 +1053,14 @@ def _preparar_itens_entrada(entradas):
     return itens_entrada, codigos_validos
 
 
-def _executar_lote_na_pagina(page, codigos_validos):
+def _executar_lote_na_pagina(page, codigos_validos, contexto=None):
     resultados = {}
     elegiveis_at = []
     origem_elegivel = {}
+    info_por_codigo = {}
+    ctx = contexto or {}
+    chat_id_ctx = str(ctx.get("chat_id") or "")
+    remetente_ctx = str(ctx.get("remetente") or "")
     agora = time.time()
 
     # Limpa entradas expiradas do cache de ATs recentes
@@ -1064,6 +1069,7 @@ def _executar_lote_na_pagina(page, codigos_validos):
             _CACHE_ATS_RECENTES.pop(cod_k, None)
 
     for codigo in codigos_validos:
+        t_item = time.time()
         # Se acabamos de criar uma AT para este mesmo pacote nos últimos 5 minutos (ex: foto reenviada/HD), reutiliza sem duplicar!
         cached_at = _CACHE_ATS_RECENTES.get(codigo)
         if cached_at and cached_at.get("at"):
@@ -1072,11 +1078,32 @@ def _executar_lote_na_pagina(page, codigos_validos):
                 "ok": True,
                 "linha": cached_at["at"],
             }
+            registrar_evento_at_bot(
+                codigo_br=codigo,
+                status_spx="Cache_AT",
+                categoria="cache_at",
+                acao="AT reutilizada (cache 5m)",
+                at_gerada=cached_at["at"],
+                chat_id=chat_id_ctx,
+                remetente=remetente_ctx,
+                tempo_s=round(time.time() - t_item, 2),
+            )
             continue
 
         info = _extrair_info_pedido_spx(page, codigo)
+        info_por_codigo[codigo] = info
 
         if not info.get("logado", True):
+            registrar_evento_at_bot(
+                codigo_br=codigo,
+                status_spx="Sessao_Expirada",
+                categoria="nao_logado",
+                acao="Bloqueado (login expirado)",
+                erro="Sessão SPX expirada",
+                chat_id=chat_id_ctx,
+                remetente=remetente_ctx,
+                tempo_s=round(time.time() - t_item, 2),
+            )
             return None, None, "🔒 *Sessão da Shopee SPX expirada!* Faça login novamente no perfil do bot (`C:\\PerfilBotShopee`) e tente novamente."
 
         cat = info["categoria"]
@@ -1088,12 +1115,14 @@ def _executar_lote_na_pagina(page, codigos_validos):
                 "ok": False,
                 "linha": f"⚠️ `{codigo}`\nNão encontrado no SPX. Confira o código.",
             }
+            registrar_evento_at_bot(codigo, status_bruto, cat, "Não encontrado", erro="Não encontrado no SPX", chat_id=chat_id_ctx, remetente=remetente_ctx, tempo_s=round(time.time() - t_item, 2))
 
         elif cat == "status_desconhecido":
             resultados[codigo] = {
                 "ok": False,
                 "linha": f"⚠️ `{codigo}`\nNão consegui confirmar o status real no SPX (nenhuma ação executada por segurança). Confira no SPX.",
             }
+            registrar_evento_at_bot(codigo, status_bruto, cat, "Ignorado por segurança", erro="Status não confirmado", chat_id=chat_id_ctx, remetente=remetente_ctx, tempo_s=round(time.time() - t_item, 2))
 
         elif cat == "delivering":
             quem = f"*{responsavel}*" if responsavel else "*(motorista não identificado no SPX)*"
@@ -1101,6 +1130,7 @@ def _executar_lote_na_pagina(page, codigos_validos):
                 "ok": True,
                 "linha": f"🚚 `{codigo}`\nNo app de {quem}",
             }
+            registrar_evento_at_bot(codigo, status_bruto, cat, "Informado em rota", responsavel=responsavel, chat_id=chat_id_ctx, remetente=remetente_ctx, tempo_s=round(time.time() - t_item, 2))
 
         elif cat == "delivered":
             quem = f"*{responsavel}*" if responsavel else "*(responsável não identificado no SPX)*"
@@ -1108,18 +1138,21 @@ def _executar_lote_na_pagina(page, codigos_validos):
                 "ok": True,
                 "linha": f"✅ `{codigo}`\nBaixado por {quem}",
             }
+            registrar_evento_at_bot(codigo, status_bruto, cat, "Informado baixado", responsavel=responsavel, chat_id=chat_id_ctx, remetente=remetente_ctx, tempo_s=round(time.time() - t_item, 2))
 
         elif cat == "intercept_return":
             resultados[codigo] = {
                 "ok": True,
                 "linha": f"↩️ `{codigo}`\n*Intercept / Return ({status_bruto}):* *DEVOLVER NA BASE!* Não entregar.",
             }
+            registrar_evento_at_bot(codigo, status_bruto, cat, "Orientado devolver na base", chat_id=chat_id_ctx, remetente=remetente_ctx, tempo_s=round(time.time() - t_item, 2))
 
         elif cat == "excecao":
             resultados[codigo] = {
                 "ok": False,
                 "linha": f"⛔ `{codigo}`\n*Status em exceção ({status_bruto}):* encaminhar para tratamento manual da base.",
             }
+            registrar_evento_at_bot(codigo, status_bruto, cat, "Exceção manual", chat_id=chat_id_ctx, remetente=remetente_ctx, tempo_s=round(time.time() - t_item, 2))
 
         elif cat == "hub_received":
             elegiveis_at.append(codigo)
@@ -1136,14 +1169,21 @@ def _executar_lote_na_pagina(page, codigos_validos):
                     "ok": False,
                     "linha": f"⚠️ `{codigo}`\nStatus *{status_bruto}* — falha ao receber na base: {msg_rec}",
                 }
+                registrar_evento_at_bot(codigo, status_bruto, cat, "Falha ao receber na base", erro=msg_rec, chat_id=chat_id_ctx, remetente=remetente_ctx, tempo_s=round(time.time() - t_item, 2))
 
     # 2. Cria UMA única AT agrupando todos os pacotes elegíveis deste envio
     at_criada = None
     if elegiveis_at:
+        t_at = time.time()
         at_code, aceitos, erros_at = _criar_at_para_codigos(page, elegiveis_at)
+        dur_at = round(time.time() - t_at, 2)
         if at_code and aceitos:
             at_criada = at_code
         for codigo in elegiveis_at:
+            info_c = info_por_codigo.get(codigo) or {}
+            st_c = info_c.get("status_bruto", "")
+            cat_c = info_c.get("categoria", "")
+            acao_base = "AT criada (recebido na base)" if "Recebido na base" in origem_elegivel.get(codigo, "") else "AT criada (Hub_Received)"
             if codigo in aceitos:
                 if at_code:
                     _CACHE_ATS_RECENTES[codigo] = {"at": at_code, "ts": time.time()}
@@ -1152,17 +1192,20 @@ def _executar_lote_na_pagina(page, codigos_validos):
                         "na_at": True,
                         "linha": at_code,
                     }
+                    registrar_evento_at_bot(codigo, st_c, cat_c, acao_base, at_gerada=at_code, chat_id=chat_id_ctx, remetente=remetente_ctx, tempo_s=dur_at)
                 else:
                     resultados[codigo] = {
                         "ok": False,
                         "linha": f"⚠️ `{codigo}`\nAdicionado à AT, mas não consegui ler o código da AT na tela. Verifique no SPX.",
                     }
+                    registrar_evento_at_bot(codigo, st_c, cat_c, "AT sem código lido", erro="Código AT não capturado", chat_id=chat_id_ctx, remetente=remetente_ctx, tempo_s=dur_at)
             else:
                 motivo_err = erros_at.get(codigo, "Recusado pelo SPX.")
                 resultados[codigo] = {
                     "ok": False,
                     "linha": f"⚠️ `{codigo}`\nNão foi possível incluir na AT: {motivo_err}",
                 }
+                registrar_evento_at_bot(codigo, st_c, cat_c, "Falha ao incluir na AT", erro=motivo_err, chat_id=chat_id_ctx, remetente=remetente_ctx, tempo_s=dur_at)
 
     return resultados, at_criada, None
 
@@ -1319,6 +1362,7 @@ def iniciar_worker_persistente(porta=3002, idle_segundos=900):
                 continue
 
             entradas = job.get("entradas") or []
+            contexto_job = job.get("contexto") or {}
             t0 = time.time()
             try:
                 itens_entrada, codigos_validos = _preparar_itens_entrada(entradas)
@@ -1334,7 +1378,7 @@ def iniciar_worker_persistente(porta=3002, idle_segundos=900):
                 for tent in range(2):
                     try:
                         pg = _garantir_pagina()
-                        resultados, at_criada, erro_sessao = _executar_lote_na_pagina(pg, codigos_validos)
+                        resultados, at_criada, erro_sessao = _executar_lote_na_pagina(pg, codigos_validos, contexto=contexto_job)
                         if erro_sessao:
                             job["resultado"] = (False, erro_sessao, round(time.time() - t0, 2))
                         else:
@@ -1394,8 +1438,12 @@ def iniciar_worker_persistente(porta=3002, idle_segundos=900):
 
             if self.path == "/processar":
                 entradas = dados.get("entradas") or []
+                contexto_req = {
+                    "chat_id": dados.get("chatId") or dados.get("chat_id") or "",
+                    "remetente": dados.get("remetente") or "",
+                }
                 ev = threading.Event()
-                job = {"acao": "processar", "entradas": entradas, "evento": ev}
+                job = {"acao": "processar", "entradas": entradas, "contexto": contexto_req, "evento": ev}
                 job_queue.put(job)
                 if not ev.wait(timeout=300):
                     self._responder_json(504, {"sucesso": False, "resposta": "❌ Timeout ao consultar SPX."})

@@ -1272,6 +1272,49 @@ def rotina_automatica_vencimentos_shopee():
     except Exception as e:
         bot.send_message(CHAT_ID_ALVO, f"❌ Erro na rotina automática da shopee (WhatsApp): {e}")
 
+_suporte_horario_lock = threading.Lock()
+
+
+def rotina_automatica_suporte_horario(chat_aviso=None, usar_local=False):
+    if not _suporte_horario_lock.acquire(blocking=False):
+        if chat_aviso:
+            bot.send_message(chat_aviso, "⏳ Já existe uma rodada de suporte (Aging/Em Rota + Termômetro) em andamento.")
+        return
+
+    def _run():
+        try:
+            import importlib
+            import config as cfg_mod
+            import termometro_operacao
+            import shopee_expedicao
+            import rotina_horaria_suporte
+            importlib.reload(cfg_mod)
+            importlib.reload(termometro_operacao)
+            importlib.reload(shopee_expedicao)
+            importlib.reload(rotina_horaria_suporte)
+            ok, resumo = rotina_horaria_suporte.executar_envio_horario_suporte(usar_shopee_local=usar_local)
+            if chat_aviso or not ok:
+                bot.send_message(chat_aviso or CHAT_ID_ALVO, resumo)
+        except Exception as e:
+            bot.send_message(chat_aviso or CHAT_ID_ALVO, f"❌ Erro na rotina horária de suporte: {e}")
+        finally:
+            _suporte_horario_lock.release()
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+@bot.message_handler(commands=['suporte_agora'])
+def command_suporte_agora(message):
+    bot.reply_to(message, "🚀 Disparando Aging iMile + Em Rota/Aging Shopee + Termômetro no WhatsApp...")
+    rotina_automatica_suporte_horario(chat_aviso=message.chat.id, usar_local=False)
+
+
+@bot.message_handler(commands=['suporte_local'])
+def command_suporte_local(message):
+    bot.reply_to(message, "⚡ Testando envio de Aging iMile + Em Rota/Aging Shopee + Termômetro (usando planilhas locais)...")
+    rotina_automatica_suporte_horario(chat_aviso=message.chat.id, usar_local=True)
+
+
 def relogio_do_bot():
     while True:
         schedule.run_pending()
@@ -1297,12 +1340,16 @@ def relogio_do_bot():
 
 schedule.every(15).minutes.do(rotina_automatica_atualizar_latencia_20m)
 
+from config import HORARIOS_SUPORTE_WHATSAPP
+for _hr_sup in HORARIOS_SUPORTE_WHATSAPP:
+    schedule.every().day.at(_hr_sup).do(rotina_automatica_suporte_horario)
+
 
 # ==============================================================
 # INICIALIZAÇÃO (SEMPRE AQUI NO FINAL)
 # ==============================================================
 threading.Thread(target=relogio_do_bot, daemon=True).start()
-print("⏰ Atualizador automático de latência ativado (a cada 15 minutos). Demais rotinas automáticas seguem desativadas.")
+print(f"⏰ Atualizador de latência (15m) + Envio horário de suporte WhatsApp ({HORARIOS_SUPORTE_WHATSAPP[0]} às {HORARIOS_SUPORTE_WHATSAPP[-1]}) ativados.")
 print("🤖 Bot iniciado e aguardando comandos manuais e validações...")
 
 try:

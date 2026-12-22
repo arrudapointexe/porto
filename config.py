@@ -1,9 +1,17 @@
 import os
 from dotenv import load_dotenv
 load_dotenv()
-
+# Destinos WhatsApp para envio horário de Aging (iMile), Em Rota/Aging (Shopee) e Termômetro.
+# Começa apontando para o seu PVD para validação. Quando quiser virar pros grupos de suporte,
+# troque pelo ID '@g.us' correspondente (ex: '120363142128658382@g.us', '120363400595483358@g.us', '120363431581631440@g.us').
 CHAT_ID_ALVO = "7078348831"
+CHAT_ID_GP_JML = "553171463005@c.us"
+CHAT_ID_GP_ITR = "553171463005@c.us"
+CHAT_ID_GP_SNB = "553171463005@c.us"
+CHAT_ID_GP_SHOPEE = "553171463005@c.us"
 
+# Janela de envio automático de hora em hora (11:00 às 22:00)
+HORARIOS_SUPORTE_WHATSAPP = [f"{h:02d}:00" for h in range(11, 23)]
 BASES_ACAREACOES = [
     ("JML", os.getenv("IMILE_JML_USER"), os.getenv("JML_IMILE_PASS")),
     ("ITR", os.getenv("IMILE_ITR_USER"), os.getenv("ITR_IMILE_PASS")),
