@@ -86,6 +86,7 @@ const recentMediaByKey = {};    // key -> [{ msgObj, time }]
 const pendingAlbumsByKey = {};  // key -> { chatId, replyToMsgId, mediaMsgs: [], extraCodes: Set, timer }
 const sentByBotIds = new Set(); // evita loop em mensagens enviadas pelo próprio bot
 const processedMsgIds = new Set(); // evita processar a mesma mensagem 2x (ex: reemissão HD do WhatsApp)
+const ciphertextPendingIds = new Set(); // evita múltiplos pollers para a mesma mensagem ciphertext aguardando descriptografia
 const resolvedDestinoCache = new Map(); // cache de destino resolvido (ex: 5531971463005@c.us -> 278842648350765@lid)
 let meuProprioLid = null; // LID oficial da conta conectada (ex: 278842648350765@lid)
 const processingQueue = [];
@@ -106,7 +107,8 @@ function ehNumeroTeste(idOuNumero) {
 
 function obterChatDestino(msg) {
     // Se você enviar uma mensagem para si mesmo no privado, msg.fromMe === true e o chat é msg.to (ou msg.chatId)
-    return msg.fromMe ? (msg.to || msg.chatId || msg.from) : (msg.from || msg.chatId);
+    const bruto = msg.fromMe ? (msg.to || msg.chatId || msg.from) : (msg.from || msg.chatId);
+    return extrairIdSerializado(bruto) || String(bruto || '');
 }
 
 function chatAutorizado(msg, chatId) {
@@ -352,7 +354,8 @@ function agendarAlbum(client, key, chatId, mediaMsg, replyToMsgId, extraCodes = 
 
     const album = pendingAlbumsByKey[key];
     // Evita duplicar a mesma mensagem
-    if (mediaMsg && !album.mediaMsgs.some((m) => m.id === mediaMsg.id)) {
+    const mediaIdStr = mediaMsg ? extrairIdSerializado(mediaMsg.id) : '';
+    if (mediaMsg && !album.mediaMsgs.some((m) => extrairIdSerializado(m.id) === mediaIdStr)) {
         album.mediaMsgs.push(mediaMsg);
     }
     for (const c of extraCodes) album.extraCodes.add(c);
@@ -361,7 +364,8 @@ function agendarAlbum(client, key, chatId, mediaMsg, replyToMsgId, extraCodes = 
     if (recentMediaByKey[key]) {
         const agora = Date.now();
         for (const item of recentMediaByKey[key]) {
-            if ((agora - item.time) <= 10000 && !album.mediaMsgs.some((m) => m.id === item.msgObj.id)) {
+            const itemIdStr = extrairIdSerializado(item.msgObj.id);
+            if ((agora - item.time) <= 10000 && !album.mediaMsgs.some((m) => extrairIdSerializado(m.id) === itemIdStr)) {
                 album.mediaMsgs.push(item.msgObj);
             }
         }
@@ -461,78 +465,144 @@ function start(client) {
     }
 
     client.onAnyMessage(async (msg) => {
+        await processarMensagemRecebida(client, msg, 'onAnyMessage');
+    });
+}
+
+async function buscarMensagemPorId(client, msgIdStr, chatId) {
+    if (!msgIdStr) return null;
+    try {
+        const m = await client.getMessageById(msgIdStr);
+        if (m) return m;
+    } catch (_) { }
+    try {
+        if (chatId && typeof client.getMessages === 'function') {
+            const recentes = await client.getMessages(chatId, { count: 15 });
+            if (Array.isArray(recentes)) {
+                const achou = recentes.find((m) => extrairIdSerializado(m && m.id) === msgIdStr);
+                if (achou) return achou;
+            }
+        }
+    } catch (_) { }
+    return null;
+}
+
+function aguardarDescriptografiaCiphertext(client, msgIdStr, chatId) {
+    if (!msgIdStr || ciphertextPendingIds.has(msgIdStr) || processedMsgIds.has(msgIdStr)) return;
+    ciphertextPendingIds.add(msgIdStr);
+    console.log(`[WPP] ⏳ Mensagem ciphertext em ${chatId} (${msgIdStr}) — aguardando descriptografia E2E do WhatsApp...`);
+
+    (async () => {
         try {
-            const msgIdStr = typeof msg.id === 'string' ? msg.id : (msg.id && msg.id._serialized ? msg.id._serialized : '');
-            if (msgIdStr && sentByBotIds.has(msgIdStr)) return;
-            if (msgIdStr && processedMsgIds.has(msgIdStr)) return;
-            if (msgIdStr) {
-                processedMsgIds.add(msgIdStr);
-                if (processedMsgIds.size > 2000) {
-                    const primeiro = processedMsgIds.values().next().value;
-                    if (primeiro) processedMsgIds.delete(primeiro);
+            const atrasosMs = [1000, 1500, 1500, 2000, 2000, 2000, 2000, 2000, 2500, 2500, 3000, 3000];
+            for (let i = 0; i < atrasosMs.length; i++) {
+                await new Promise((r) => setTimeout(r, atrasosMs[i]));
+                if (processedMsgIds.has(msgIdStr)) return;
+
+                const msgAtualizada = await buscarMensagemPorId(client, msgIdStr, chatId);
+                if (msgAtualizada && msgAtualizada.type && msgAtualizada.type !== 'ciphertext') {
+                    console.log(`[WPP] 🔓 Mensagem descriptografada após ${i + 1} tentativa(s): type=${msgAtualizada.type} caption="${msgAtualizada.caption || ''}"`);
+                    await processarMensagemRecebida(client, msgAtualizada, 'ciphertext_poller');
+                    return;
                 }
             }
+            console.warn(`[WPP] ⚠️ Mensagem ${msgIdStr} em ${chatId} permaneceu ciphertext após espera máxima.`);
+        } catch (e) {
+            console.warn(`[WPP] ⚠️ Erro ao aguardar descriptografia de ${msgIdStr}:`, e.message || e);
+        } finally {
+            ciphertextPendingIds.delete(msgIdStr);
+        }
+    })();
+}
 
-            const chatId = obterChatDestino(msg);
-            if (!chatAutorizado(msg, chatId)) return;
+async function processarMensagemRecebida(client, msg, origem = 'onAnyMessage') {
+    try {
+        if (!msg) return;
+        const msgIdStr = extrairIdSerializado(msg.id);
+        if (msgIdStr && sentByBotIds.has(msgIdStr)) return;
 
-            const senderKey = `${chatId}::${msg.author || msg.from || 'self'}`;
-            const msgText = (msg.type === 'chat') ? (msg.body || '') : (msg.caption || '');
+        const chatId = obterChatDestino(msg);
+        if (!chatAutorizado(msg, chatId)) return;
 
-            // Ignora respostas enviadas pelo próprio robô para nunca dar loop
-            if (msg.fromMe && REGEX_RESPOSTA_BOT.test(msgText.trim())) return;
+        // Mensagem de grupo ainda sendo descriptografada pelo WhatsApp Web (E2EE sender key):
+        // NÃO marcar em processedMsgIds! Aguarda a descriptografia via reemissão ou polling.
+        if (msg.type === 'ciphertext') {
+            aguardarDescriptografiaCiphertext(client, msgIdStr, chatId);
+            return;
+        }
 
-            const temGatilhoAt = REGEX_GATILHO_AT.test(msgText);
-            const codigosTexto = extrairCodigosBR(msgText);
+        // Ignora envelopes/notificações sem conteúdo acionável (evita poluir o dedup)
+        const tiposIgnorados = new Set(['album', 'revoked', 'protocol', 'gp2', 'notification_template', 'e2e_notification']);
+        if (tiposIgnorados.has(msg.type)) return;
 
-            const snippetBody = (msg.body && msg.body.length > 50) ? '[MIDIA/BASE64]' : (msg.body || '');
-            console.log(`[WPP] chat=${chatId} fromMe=${Boolean(msg.fromMe)} type=${msg.type} caption="${msg.caption || ''}" body="${snippetBody}"`);
+        if (msgIdStr && processedMsgIds.has(msgIdStr)) return;
+        if (msgIdStr) {
+            processedMsgIds.add(msgIdStr);
+            if (processedMsgIds.size > 2000) {
+                const primeiro = processedMsgIds.values().next().value;
+                if (primeiro) processedMsgIds.delete(primeiro);
+            }
+        }
 
-            // 1. Chegou uma FOTO
-            if (ehMidiaImagem(msg)) {
-                // Se já existe um álbum aguardando mais fotos desse remetente (mesma leva de fotos enviadas juntas!)
-                if (pendingAlbumsByKey[senderKey] && !temGatilhoAt) {
-                    agendarAlbum(client, senderKey, chatId, msg, pendingAlbumsByKey[senderKey].replyToMsgId);
-                    return;
-                }
+        const autorStr = extrairIdSerializado(msg.author) || extrairIdSerializado(msg.from) || 'self';
+        const senderKey = `${chatId}::${autorStr}`;
+        const msgText = (msg.type === 'chat') ? (msg.body || '') : (msg.caption || '');
 
-                // Se a foto já veio com a legenda gatilho (ex: "AT" ou "#AT" ou "teste_at")
-                if (temGatilhoAt) {
-                    agendarAlbum(client, senderKey, chatId, msg, msg.id, codigosTexto);
-                    return;
-                }
+        // Ignora respostas enviadas pelo próprio robô para nunca dar loop
+        if (msg.fromMe && REGEX_RESPOSTA_BOT.test(msgText.trim())) return;
 
-                // Foto sem legenda: guarda no buffer recente caso venha outra foto com legenda ou texto "AT" logo em seguida
-                limparFotosAntigas(senderKey);
-                if (!recentMediaByKey[senderKey]) recentMediaByKey[senderKey] = [];
-                recentMediaByKey[senderKey].push({ msgObj: msg, time: Date.now() });
+        const temGatilhoAt = REGEX_GATILHO_AT.test(msgText);
+        const codigosTexto = extrairCodigosBR(msgText);
+
+        const snippetBody = (msg.body && msg.body.length > 50) ? '[MIDIA/BASE64]' : (msg.body || '');
+        console.log(`[WPP] (${origem}) chat=${chatId} fromMe=${Boolean(msg.fromMe)} type=${msg.type} caption="${msg.caption || ''}" body="${snippetBody}"`);
+
+        const replyId = msgIdStr || msg.id;
+
+        // 1. Chegou uma FOTO
+        if (ehMidiaImagem(msg)) {
+            // Se já existe um álbum aguardando mais fotos desse remetente (mesma leva de fotos enviadas juntas!)
+            if (pendingAlbumsByKey[senderKey] && !temGatilhoAt) {
+                agendarAlbum(client, senderKey, chatId, msg, pendingAlbumsByKey[senderKey].replyToMsgId);
                 return;
             }
 
-            // 2. Chegou mensagem de TEXTO com o gatilho ("AT", "#AT", "teste_at")
-            if (msg.type === 'chat' && temGatilhoAt) {
-                // 2A. Respondeu marcando uma foto específica
-                if (msg.quotedMsgId) {
-                    const quotedMsg = await client.getMessageById(msg.quotedMsgId);
-                    if (quotedMsg && ehMidiaImagem(quotedMsg)) {
-                        enfileirarLote(client, chatId, msg.id, [quotedMsg], codigosTexto);
-                        return;
-                    }
-                }
+            // Se a foto já veio com a legenda gatilho (ex: "AT", "#AT", "Confere", "teste_at")
+            if (temGatilhoAt) {
+                agendarAlbum(client, senderKey, chatId, msg, replyId, codigosTexto);
+                return;
+            }
 
-                // 2B. Enviou 1 ou várias fotos sem legenda nos últimos 2 minutos e agora mandou "AT"
-                limparFotosAntigas(senderKey);
-                const fotosRecentes = (recentMediaByKey[senderKey] || []).map((i) => i.msgObj);
-                delete recentMediaByKey[senderKey];
+            // Foto sem legenda: guarda no buffer recente caso venha outra foto com legenda ou texto "AT" logo em seguida
+            limparFotosAntigas(senderKey);
+            if (!recentMediaByKey[senderKey]) recentMediaByKey[senderKey] = [];
+            recentMediaByKey[senderKey].push({ msgObj: msg, time: Date.now() });
+            return;
+        }
 
-                if (fotosRecentes.length > 0 || codigosTexto.length > 0) {
-                    enfileirarLote(client, chatId, msg.id, fotosRecentes, codigosTexto);
+        // 2. Chegou mensagem de TEXTO com o gatilho ("AT", "#AT", "Confere", "teste_at")
+        if (msg.type === 'chat' && temGatilhoAt) {
+            // 2A. Respondeu marcando uma foto específica
+            if (msg.quotedMsgId) {
+                const quotedMsg = await client.getMessageById(msg.quotedMsgId);
+                if (quotedMsg && ehMidiaImagem(quotedMsg)) {
+                    enfileirarLote(client, chatId, replyId, [quotedMsg], codigosTexto);
+                    return;
                 }
             }
-        } catch (e) {
-            console.error('Error handling message', e);
+
+            // 2B. Enviou 1 ou várias fotos sem legenda nos últimos 2 minutos e agora mandou "AT"
+            limparFotosAntigas(senderKey);
+            const fotosRecentes = (recentMediaByKey[senderKey] || []).map((i) => i.msgObj);
+            delete recentMediaByKey[senderKey];
+
+            if (fotosRecentes.length > 0 || codigosTexto.length > 0) {
+                enfileirarLote(client, chatId, replyId, fotosRecentes, codigosTexto);
+            }
         }
-    });
+    } catch (e) {
+        console.error('Error handling message', e);
+    }
 }
 
 function registrarMensagemEnviada(sent) {
