@@ -29,8 +29,8 @@ const TEMPO_ESPERA_ALBUM_MS = 4500;
 // Janela (em ms) para fotos enviadas sem legenda antes do motorista digitar "AT"
 const JANELA_FOTOS_RECENTES_MS = 120000;
 
-// Palavra-gatilho padronizada: aceita "AT", "#AT", "Pedir AT", "teste_at"
-const REGEX_GATILHO_AT = /(?:^|[\s\n])(#?at|teste_at)(?:$|[\s\n.,!?:;-])/i;
+// Palavra-gatilho padronizada: aceita "AT", "#AT", "Pedir AT", "teste_at" e variações de "confer..." (confere, conferir, confer)
+const REGEX_GATILHO_AT = /(?:^|[\s\n])(#?at|teste_at|confer[a-zà-ÿ]*)(?:$|[\s\n.,!?:;-])/i;
 
 // Prefixo das próprias respostas do bot (evita loop infinito ao testar no próprio privado)
 const REGEX_RESPOSTA_BOT = /^(AT20\d{6}[A-Z0-9]{2,16}$|📦 \*Verificação Shopee|✅ `BR|🚚 `BR|↩️ `BR|⚠️ `BR|⛔ `BR|❌ \*Foto|❌ Erro no robô|🔒 \*Sessão da Shopee|🚨 \*Acareação|✍️ Assinatura —|📸 Foto da Baixa —|📸 Comprovante —)/;
