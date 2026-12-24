@@ -26,8 +26,11 @@ const GRUPOS_PERMITIDOS = [
 // Tempo que o bot aguarda para juntar todas as fotos de um mesmo álbum (enviadas em conjunto)
 const TEMPO_ESPERA_ALBUM_MS = 4500;
 
-// Janela (em ms) para fotos enviadas sem legenda antes do motorista digitar "AT"
+// Janela (em ms) para fotos/códigos enviados sem gatilho antes do motorista digitar "AT"/"Confere"
 const JANELA_FOTOS_RECENTES_MS = 120000;
+
+// Janela (em ms) para aceitar foto/código logo após o motorista digitar "AT"/"Confere" primeiro
+const JANELA_GATILHO_PENDENTE_MS = 25000;
 
 // Palavra-gatilho padronizada: aceita "AT", "#AT", "Pedir AT", "teste_at" e variações de "confer..." (confere, conferir, confer)
 const REGEX_GATILHO_AT = /(?:^|[\s\n])(#?at|teste_at|confer[a-zà-ÿ]*)(?:$|[\s\n.,!?:;-])/i;
@@ -83,6 +86,8 @@ process.on('SIGTERM', () => { encerrarShopeeWorker(); process.exit(0); });
 // ESTADO EM MEMÓRIA (ÁLBUNS + FILA SEQUENCIAL)
 // ==============================================================
 const recentMediaByKey = {};    // key -> [{ msgObj, time }]
+const recentCodesByKey = {};    // key -> [{ code, time }]
+const pendingTriggerByKey = {}; // key -> { time, replyId } (quando o usuário manda "AT"/"Confere" primeiro e o BR/foto logo depois)
 const pendingAlbumsByKey = {};  // key -> { chatId, replyToMsgId, mediaMsgs: [], extraCodes: Set, timer }
 const sentByBotIds = new Set(); // evita loop em mensagens enviadas pelo próprio bot
 const processedMsgIds = new Set(); // evita processar a mesma mensagem 2x (ex: reemissão HD do WhatsApp)
@@ -153,10 +158,20 @@ function extrairCodigosBR(texto) {
 
 function limparFotosAntigas(key) {
     const agora = Date.now();
-    if (!recentMediaByKey[key]) return;
-    recentMediaByKey[key] = recentMediaByKey[key].filter((item) => (agora - item.time) < JANELA_FOTOS_RECENTES_MS);
-    if (recentMediaByKey[key].length === 0) {
-        delete recentMediaByKey[key];
+    if (recentMediaByKey[key]) {
+        recentMediaByKey[key] = recentMediaByKey[key].filter((item) => (agora - item.time) < JANELA_FOTOS_RECENTES_MS);
+        if (recentMediaByKey[key].length === 0) {
+            delete recentMediaByKey[key];
+        }
+    }
+    if (recentCodesByKey[key]) {
+        recentCodesByKey[key] = recentCodesByKey[key].filter((item) => (agora - item.time) < JANELA_FOTOS_RECENTES_MS);
+        if (recentCodesByKey[key].length === 0) {
+            delete recentCodesByKey[key];
+        }
+    }
+    if (pendingTriggerByKey[key] && (agora - pendingTriggerByKey[key].time) >= JANELA_GATILHO_PENDENTE_MS) {
+        delete pendingTriggerByKey[key];
     }
 }
 
@@ -561,6 +576,8 @@ async function processarMensagemRecebida(client, msg, origem = 'onAnyMessage') {
 
         // 1. Chegou uma FOTO
         if (ehMidiaImagem(msg)) {
+            limparFotosAntigas(senderKey);
+
             // Se já existe um álbum aguardando mais fotos desse remetente (mesma leva de fotos enviadas juntas!)
             if (pendingAlbumsByKey[senderKey] && !temGatilhoAt) {
                 agendarAlbum(client, senderKey, chatId, msg, pendingAlbumsByKey[senderKey].replyToMsgId);
@@ -568,36 +585,77 @@ async function processarMensagemRecebida(client, msg, origem = 'onAnyMessage') {
             }
 
             // Se a foto já veio com a legenda gatilho (ex: "AT", "#AT", "Confere", "teste_at")
-            if (temGatilhoAt) {
+            // ou se o remetente acabou de enviar "AT"/"Confere" segundos antes
+            const gatilhoRecente = pendingTriggerByKey[senderKey];
+            if (temGatilhoAt || gatilhoRecente) {
+                delete pendingTriggerByKey[senderKey];
                 agendarAlbum(client, senderKey, chatId, msg, replyId, codigosTexto);
                 return;
             }
 
             // Foto sem legenda: guarda no buffer recente caso venha outra foto com legenda ou texto "AT" logo em seguida
-            limparFotosAntigas(senderKey);
             if (!recentMediaByKey[senderKey]) recentMediaByKey[senderKey] = [];
             recentMediaByKey[senderKey].push({ msgObj: msg, time: Date.now() });
             return;
         }
 
-        // 2. Chegou mensagem de TEXTO com o gatilho ("AT", "#AT", "Confere", "teste_at")
-        if (msg.type === 'chat' && temGatilhoAt) {
-            // 2A. Respondeu marcando uma foto específica
-            if (msg.quotedMsgId) {
-                const quotedMsg = await client.getMessageById(msg.quotedMsgId);
-                if (quotedMsg && ehMidiaImagem(quotedMsg)) {
-                    enfileirarLote(client, chatId, replyId, [quotedMsg], codigosTexto);
-                    return;
+        // 2. Chegou mensagem de TEXTO
+        if (msg.type === 'chat') {
+            limparFotosAntigas(senderKey);
+
+            // 2A. Texto COM o gatilho ("AT", "#AT", "Confere", "teste_at")
+            if (temGatilhoAt) {
+                // Respondeu marcando uma mensagem específica (foto OU texto com código BR)
+                if (msg.quotedMsgId) {
+                    const quotedMsg = await client.getMessageById(msg.quotedMsgId);
+                    if (quotedMsg) {
+                        const quotedCodes = extrairCodigosBR(quotedMsg.body || quotedMsg.caption || '');
+                        const todosCodigos = [...new Set([...codigosTexto, ...quotedCodes])];
+                        if (ehMidiaImagem(quotedMsg)) {
+                            delete pendingTriggerByKey[senderKey];
+                            enfileirarLote(client, chatId, replyId, [quotedMsg], todosCodigos);
+                            return;
+                        }
+                        if (todosCodigos.length > 0) {
+                            delete pendingTriggerByKey[senderKey];
+                            enfileirarLote(client, chatId, replyId, [], todosCodigos);
+                            return;
+                        }
+                    }
                 }
+
+                // Puxa fotos E códigos BR enviados sem gatilho nos últimos 2 minutos pelo mesmo remetente
+                const fotosRecentes = (recentMediaByKey[senderKey] || []).map((i) => i.msgObj);
+                const codigosRecentes = (recentCodesByKey[senderKey] || []).map((i) => i.code);
+                delete recentMediaByKey[senderKey];
+                delete recentCodesByKey[senderKey];
+
+                const todosCodigos = [...new Set([...codigosRecentes, ...codigosTexto])];
+
+                if (fotosRecentes.length > 0 || todosCodigos.length > 0) {
+                    delete pendingTriggerByKey[senderKey];
+                    enfileirarLote(client, chatId, replyId, fotosRecentes, todosCodigos);
+                } else {
+                    // Mandou só "AT" / "Confere" primeiro — aguarda até 25s pela foto ou código BR logo em seguida
+                    pendingTriggerByKey[senderKey] = { time: Date.now(), replyId };
+                }
+                return;
             }
 
-            // 2B. Enviou 1 ou várias fotos sem legenda nos últimos 2 minutos e agora mandou "AT"
-            limparFotosAntigas(senderKey);
-            const fotosRecentes = (recentMediaByKey[senderKey] || []).map((i) => i.msgObj);
-            delete recentMediaByKey[senderKey];
-
-            if (fotosRecentes.length > 0 || codigosTexto.length > 0) {
-                enfileirarLote(client, chatId, replyId, fotosRecentes, codigosTexto);
+            // 2B. Texto SEM gatilho, mas contendo código(s) BR... (ex: mandou o BR numa msg e vai mandar "Confere"/"At" na próxima)
+            if (codigosTexto.length > 0) {
+                if (pendingTriggerByKey[senderKey]) {
+                    delete pendingTriggerByKey[senderKey];
+                    enfileirarLote(client, chatId, replyId, [], codigosTexto);
+                    return;
+                }
+                if (!recentCodesByKey[senderKey]) recentCodesByKey[senderKey] = [];
+                const agora = Date.now();
+                for (const cod of codigosTexto) {
+                    if (!recentCodesByKey[senderKey].some((item) => item.code === cod)) {
+                        recentCodesByKey[senderKey].push({ code: cod, time: agora });
+                    }
+                }
             }
         }
     } catch (e) {
