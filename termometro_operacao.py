@@ -28,6 +28,26 @@ def _normalizar_motorista(nome):
     return s
 
 
+def _normalizar_cidade_simples(texto):
+    t = str(texto or "").strip().upper()
+    for a, b in (
+        ("Á", "A"), ("À", "A"), ("Â", "A"), ("Ã", "A"),
+        ("É", "E"), ("Ê", "E"), ("Í", "I"),
+        ("Ó", "O"), ("Ô", "O"), ("Õ", "O"), ("Ú", "U"), ("Ç", "C"),
+    ):
+        t = t.replace(a, b)
+    return " ".join(t.split())
+
+
+def _resolver_base_operacional_imile(base_val, cidade_val):
+    """Regra operacional: São Gonçalo do Rio Abaixo é da base ITR, mas pertence ao grupo/termômetro de JML."""
+    cid = _normalizar_cidade_simples(cidade_val)
+    if "SAO GONCALO DO RIO ABAIXO" in cid:
+        return "JML"
+    b = str(base_val or "").strip().upper()
+    return b or "IMILE"
+
+
 def _extrair_registros_imile(df_imile):
     if df_imile is None or df_imile.empty:
         return []
@@ -44,13 +64,26 @@ def _extrair_registros_imile(df_imile):
         (c for c in df.columns if "waybill status" in c.lower()), None
     )
     col_base = next((c for c in df.columns if c.lower() == "base"), None)
+    col_cid_c = next((c for c in df.columns if "consignee city" in c.lower()), None)
+    col_cid_d = next((c for c in df.columns if "destination city" in c.lower()), None)
 
     if not col_awb:
         return []
 
+    if col_cid_c and col_cid_d:
+        serie_cid = df[col_cid_c].fillna(df[col_cid_d])
+    elif col_cid_c:
+        serie_cid = df[col_cid_c]
+    elif col_cid_d:
+        serie_cid = df[col_cid_d]
+    else:
+        serie_cid = pd.Series("", index=df.index)
+
+    serie_base_orig = df[col_base] if col_base else pd.Series("IMILE", index=df.index)
+
     df["_awb"] = df[col_awb].astype(str).str.strip()
     df["_mot"] = df[col_mot].apply(_normalizar_motorista) if col_mot else "(Sem Motorista)"
-    df["_base"] = df[col_base].astype(str).str.strip().str.upper() if col_base else "IMILE"
+    df["_base"] = [_resolver_base_operacional_imile(b, c) for b, c in zip(serie_base_orig, serie_cid)]
     df["_st"] = df[col_status].astype(str).str.strip().str.lower() if col_status else ""
     df["_em_rota"] = df["_st"].isin(STATUS_ROTA_IMILE) & (df["_mot"] != "(Sem Motorista)")
 
@@ -80,7 +113,12 @@ def _extrair_registros_shopee(df_shopee):
 
     df["_awb"] = df["Tracking Number"].astype(str).str.strip()
     df["_mot"] = df["Motorista"].apply(_normalizar_motorista) if "Motorista" in df.columns else "(Sem Motorista)"
-    df["_base"] = df["Base"].astype(str).str.strip().str.upper() if "Base" in df.columns else "XPT-JML"
+    if "Base_Envio" in df.columns:
+        df["_base"] = df["Base_Envio"].astype(str).str.strip().str.upper()
+    elif "Base" in df.columns:
+        df["_base"] = df["Base"].astype(str).str.strip().str.upper()
+    else:
+        df["_base"] = "JML"
     df["_em_rota"] = (df["Status"].astype(str).str.strip() == "Em Rota") & (df["_mot"] != "(Sem Motorista)")
 
     registros = []
@@ -293,35 +331,140 @@ def analisar_termometro(operacao, base=None, data_dia=None, min_pacotes_travado=
     }
 
 
-def formatar_termometro_whatsapp(analise, titulo):
-    """Formata mensagem concisa do Termômetro para acompanhar os prints de Aging/Em Rota no WhatsApp."""
-    if not analise or not analise.get("tem_dados"):
-        return f"🌡️ *TERMÔMETRO {titulo}*\nColetando 1º snapshot do dia para calcular ritmo..."
+def _montar_resumo_aging_df(df_sub, col_mot, col_aging="aging", cap=7):
+    """Resume distribuição de dias sem movimentar (0d..7d+) e top motoristas mais atrasados."""
+    if df_sub is None or df_sub.empty or col_aging not in df_sub.columns:
+        return None
+    d = df_sub.copy()
+    d["_ag"] = pd.to_numeric(d[col_aging], errors="coerce").fillna(0).clip(lower=0).astype(int)
+    d["_bucket"] = d["_ag"].clip(upper=cap)
+    d["_mot"] = d[col_mot].apply(_normalizar_motorista) if col_mot and col_mot in d.columns else "(Sem Motorista)"
 
-    linhas = [
-        f"🌡️ *TERMÔMETRO {titulo}* ({analise['hora_atual']})",
-        f"🚚 Em Rota: *{analise['em_rota_atual']}* | 📦 Piso: *{analise['piso_atual']}*",
-    ]
+    contagem = d["_bucket"].value_counts().to_dict()
+    por_dia = {int(k): int(v) for k, v in sorted(contagem.items())}
+    if 0 not in por_dia:
+        por_dia[0] = 0
+        por_dia = dict(sorted(por_dia.items()))
 
-    if analise.get("qtd_snapshots", 0) >= 2:
-        linhas.append(
-            f"✅ Baixas hoje: *{analise['entregas_dia']}* ({analise['pct_entregue']}%) | ⚡ Ritmo: *{analise['ritmo_hora']} pct/h*"
-        )
-        if analise.get("top_1h"):
-            top_txt = ", ".join(
-                f"{m['motorista'].split(' ')[0].title()} (+{m['entregas_1h']})"
-                for m in analise["top_1h"][:3]
-            )
-            linhas.append(f"🚀 Acelerando (últ. 1h): {top_txt}")
+    atrasados_2p = int((d["_ag"] >= 2).sum())
+    criticos_4p = int((d["_ag"] >= 4).sum())
 
-        if analise.get("travados"):
-            linhas.append("")
-            linhas.append("🚨 *MOTORISTAS TRAVADOS (0 baixas há ≥2h):*")
-            for t in analise["travados"][:6]:
-                linhas.append(f"• {t['motorista']} — *{t['restantes']}* pcts ({t['horas_sem_baixa']}h sem baixa)")
+    # Top motoristas com pacotes >= 2 dias sem movimentar (priorizando maior atraso e maior volume)
+    d_atr = d[(d["_ag"] >= 2) & (d["_mot"] != "(Sem Motorista)")]
+    top_atrasados = []
+    if not d_atr.empty:
+        for mot, grp in d_atr.groupby("_mot"):
+            top_atrasados.append({
+                "motorista": mot,
+                "qtd": int(len(grp)),
+                "max_dias": int(grp["_ag"].max()),
+                "qtd_4p": int((grp["_ag"] >= 4).sum()),
+            })
+        top_atrasados.sort(key=lambda x: (-x["qtd_4p"], -x["max_dias"], -x["qtd"]))
+
+    return {
+        "total": int(len(d)),
+        "cap": cap,
+        "por_dia": por_dia,
+        "atrasados_2p": atrasados_2p,
+        "criticos_4p": criticos_4p,
+        "top_atrasados": top_atrasados[:5],
+    }
+
+
+def resumir_aging_imile(base=None, caminho_excel=ARQUIVO_IMILE):
+    if not os.path.exists(caminho_excel):
+        return None
+    try:
+        df = pd.read_excel(caminho_excel, dtype=str)
+        df.columns = df.columns.astype(str).str.strip()
+        if "Type" in df.columns:
+            df = df[df["Type"].astype(str).str.upper() != "CLOSED"]
+        if df.empty or "aging" not in df.columns:
+            return None
+        col_base = next((c for c in df.columns if c.lower() == "base"), None)
+        col_cid_c = next((c for c in df.columns if "consignee city" in c.lower()), None)
+        col_cid_d = next((c for c in df.columns if "destination city" in c.lower()), None)
+        col_mot = next((c for c in df.columns if "driver name" in c.lower() or c.lower() == "motorista"), None)
+
+        if col_cid_c and col_cid_d:
+            serie_cid = df[col_cid_c].fillna(df[col_cid_d])
+        elif col_cid_c:
+            serie_cid = df[col_cid_c]
+        elif col_cid_d:
+            serie_cid = df[col_cid_d]
         else:
-            linhas.append("🟢 Nenhum motorista travado (≥10 pcts sem baixa há 2h).")
+            serie_cid = pd.Series("", index=df.index)
+
+        serie_base = df[col_base] if col_base else pd.Series("IMILE", index=df.index)
+        df["_base_op"] = [_resolver_base_operacional_imile(b, c) for b, c in zip(serie_base, serie_cid)]
+        if base:
+            df = df[df["_base_op"] == str(base).strip().upper()]
+        return _montar_resumo_aging_df(df, col_mot=col_mot, col_aging="aging")
+    except Exception as e:
+        print(f"[TERMOMETRO] Aviso ao resumir aging iMile: {e}")
+        return None
+
+
+def resumir_aging_shopee(df_shopee, base=None):
+    if df_shopee is None or df_shopee.empty:
+        return None
+    try:
+        df = df_shopee.copy()
+        if base and "Base_Envio" in df.columns:
+            df = df[df["Base_Envio"].astype(str).str.upper() == str(base).strip().upper()]
+        elif base and "Base" in df.columns:
+            df = df[df["Base"].astype(str).str.upper() == str(base).strip().upper()]
+        return _montar_resumo_aging_df(df, col_mot="Motorista", col_aging="aging")
+    except Exception as e:
+        print(f"[TERMOMETRO] Aviso ao resumir aging Shopee: {e}")
+        return None
+
+
+def formatar_termometro_whatsapp(analise, titulo, resumo_aging=None):
+    """Formata mensagem concisa do Termômetro + resumo de Aging (dias sem movimentar) para o WhatsApp."""
+    if not analise or not analise.get("tem_dados"):
+        linhas = [f"🌡️ *TERMÔMETRO {titulo}*", "Coletando 1º snapshot do dia para calcular ritmo..."]
     else:
-        linhas.append("⏳ _1º registro do dia salvo — ritmo e alertas de travados aparecem a partir da próxima hora._")
+        linhas = [
+            f"🌡️ *TERMÔMETRO {titulo}* ({analise['hora_atual']})",
+            f"🚚 Em Rota: *{analise['em_rota_atual']}* | 📦 Piso: *{analise['piso_atual']}*",
+        ]
+
+        if analise.get("qtd_snapshots", 0) >= 2:
+            linhas.append(
+                f"✅ Baixas hoje: *{analise['entregas_dia']}* ({analise['pct_entregue']}%) | ⚡ Ritmo: *{analise['ritmo_hora']} pct/h*"
+            )
+            if analise.get("top_1h"):
+                top_txt = ", ".join(
+                    f"{m['motorista'].split(' ')[0].title()} (+{m['entregas_1h']})"
+                    for m in analise["top_1h"][:3]
+                )
+                linhas.append(f"🚀 Acelerando (últ. 1h): {top_txt}")
+
+            if analise.get("travados"):
+                linhas.append("")
+                linhas.append("🚨 *MOTORISTAS TRAVADOS (0 baixas há ≥2h):*")
+                for t in analise["travados"][:6]:
+                    linhas.append(f"• {t['motorista']} — *{t['restantes']}* pcts ({t['horas_sem_baixa']}h sem baixa)")
+            else:
+                linhas.append("🟢 Nenhum motorista travado (≥10 pcts sem baixa há 2h).")
+        else:
+            linhas.append("⏳ _1º registro do dia salvo — ritmo e alertas de travados aparecem a partir da próxima hora._")
+
+    if resumo_aging and resumo_aging.get("por_dia"):
+        cap = int(resumo_aging.get("cap", 7))
+        partes_ag = []
+        for d, q in resumo_aging["por_dia"].items():
+            if d == 0 or q > 0:
+                rot = f"{cap}d+" if d >= cap else f"{d}d"
+                partes_ag.append(f"*{rot}:* {q}")
+        linhas.append("")
+        linhas.append("⏱️ *Latência (dias sem movimentar):*")
+        linhas.append(" | ".join(partes_ag))
+        if resumo_aging.get("top_atrasados"):
+            linhas.append("🔥 *Mais atrasados (≥2d sem mov.):*")
+            for m in resumo_aging["top_atrasados"][:4]:
+                linhas.append(f"• {m['motorista']} — *{m['qtd']}* pct(s) (até *{m['max_dias']}d*)")
 
     return "\n".join(linhas)

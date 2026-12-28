@@ -1285,10 +1285,12 @@ def rotina_automatica_suporte_horario(chat_aviso=None, usar_local=False):
         try:
             import importlib
             import config as cfg_mod
+            import gerar_vencimentos
             import termometro_operacao
             import shopee_expedicao
             import rotina_horaria_suporte
             importlib.reload(cfg_mod)
+            importlib.reload(gerar_vencimentos)
             importlib.reload(termometro_operacao)
             importlib.reload(shopee_expedicao)
             importlib.reload(rotina_horaria_suporte)

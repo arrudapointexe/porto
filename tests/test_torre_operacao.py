@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import pandas as pd
 
+import gerar_vencimentos
 import operacao_db
 import shopee_expedicao
 import termometro_operacao
@@ -121,6 +122,127 @@ class TestTorreOperacao(unittest.TestCase):
                 self.assertIn("MOTORISTAS TRAVADOS", txt)
                 self.assertIn("TRAVADO", txt)
                 self.assertIn("Carlos (+8)", txt)
+
+    def test_imile_sao_goncalo_vai_para_jml_e_colunas_aging_0d_a_7p(self):
+        # Regra operacional: São Gonçalo do Rio Abaixo (com acento e ç) é ITR na iMile, mas vai pro grupo de JML
+        cid_norm = gerar_vencimentos.normalizar_cidade("São Gonçalo do Rio Abaixo")
+        self.assertEqual(cid_norm, "SAO GONCALO DO RIO ABAIXO")
+        self.assertEqual(
+            gerar_vencimentos.resolver_base_envio_imile("ITR", cid_norm),
+            "JML",
+        )
+        self.assertEqual(
+            gerar_vencimentos.resolver_base_envio_imile("ITR", "ITABIRA"),
+            "ITR",
+        )
+
+        df_imile = pd.DataFrame([
+            {
+                "Base": "ITR",
+                "Waybill No": "W1",
+                "Consignee City": "São Gonçalo do Rio Abaixo",
+                "Driver Name": "ALEXANDRA",
+                "Last scan type": "Out For Delivery",
+                "aging": 0,
+                "Type": "Not Closed",
+            },
+            {
+                "Base": "ITR",
+                "Waybill No": "W2",
+                "Consignee City": "São Gonçalo do Rio Abaixo",
+                "Driver Name": "ALEXANDRA",
+                "Last scan type": "Out For Delivery",
+                "aging": 9,
+                "Type": "Not Closed",
+            },
+            {
+                "Base": "ITR",
+                "Waybill No": "W3",
+                "Consignee City": "Itabira",
+                "Driver Name": "ITABIRA_MOT",
+                "Last scan type": "Out For Delivery",
+                "aging": 4,
+                "Type": "Not Closed",
+            },
+        ])
+        regs = termometro_operacao._extrair_registros_imile(df_imile)
+        mapa = {(r["base"], r["motorista"]): r["total_em_rota"] for r in regs}
+        self.assertEqual(mapa.get(("JML", "ALEXANDRA")), 2)
+        self.assertNotIn(("ITR", "ALEXANDRA"), mapa)
+        self.assertEqual(mapa.get(("ITR", "ITABIRA_MOT")), 1)
+
+        # Verifica HTML com colunas 0d e 7d+ e destaque de atraso
+        df_html = pd.DataFrame([
+            {"Waybill Status": "EM ROTA", "City": "SAO GONCALO DO RIO ABAIXO", "Driver Name": "ALEXANDRA", "aging": 0},
+            {"Waybill Status": "EM ROTA", "City": "SAO GONCALO DO RIO ABAIXO", "Driver Name": "ALEXANDRA", "aging": 9},
+            {"Waybill Status": "EM ROTA", "City": "NOVA ERA", "Driver Name": "BRUNO", "aging": 0},
+        ])
+        html = gerar_vencimentos.gerar_tabela_html(df_html, titulo="TESTE JML")
+        self.assertIn(">0d<", html)
+        self.assertIn(">7d+<", html)
+        self.assertIn("ag-5p", html)
+        self.assertIn("mot-crit", html)
+        self.assertIn("SAO GONCALO DO RIO ABAIXO (Base ITR)", html)
+        # Motorista mais atrasado (ALEXANDRA com 9d) aparece antes de BRUNO (0d)
+        self.assertLess(html.index("ALEXANDRA"), html.index("BRUNO"))
+
+    def test_shopee_dias_sem_movimentar_e_tabela_colunas(self):
+        df_bruto = pd.DataFrame([
+            {
+                # Chegou dia 18, mas saiu em entrega hoje (22) -> 0 dias sem movimentar!
+                "SLS Tracking Number": "BR260000000101A",
+                "Current Station": "XPT_MG_João Monlevade",
+                "Destination Station": "XPT_MG_João Monlevade",
+                "Zipcode Name": "35930001",
+                "Driver Name": "MOTORISTA_ATIVO",
+                "Status": "Delivering",
+                "Current Station Received Time": "18-12-2026 08:00",
+                "Delivering Time": "22-12-2026 07:30",
+            },
+            {
+                # Chegou dia 18, saiu em entrega dia 19 e não movimentou mais -> 3 dias sem movimentar!
+                "SLS Tracking Number": "BR260000000102B",
+                "Current Station": "XPT_MG_João Monlevade",
+                "Destination Station": "XPT_MG_João Monlevade",
+                "Zipcode Name": "35930001",
+                "Driver Name": "MOTORISTA_ATRASADO",
+                "Status": "Delivering",
+                "Current Station Received Time": "18-12-2026 08:00",
+                "Delivering Time": "19-12-2026 09:00",
+            },
+            {
+                # Santa Bárbara -> Base_Envio = SNB, OnHold desde dia 17 -> 5 dias sem movimentar!
+                "SLS Tracking Number": "BR260000000103C",
+                "Current Station": "XPT_MG_João Monlevade",
+                "Destination Station": "XPT_MG_João Monlevade",
+                "Zipcode Name": "35960000",
+                "Driver Name": "MOTORISTA_SNB",
+                "Status": "OnHold",
+                "Current Station Received Time": "16-12-2026 08:00",
+                "OnHold Time": "17-12-2026 14:00",
+            },
+        ])
+        mapa_ceps = {"35930001": "João Monlevade", "35960000": "Santa Bárbara"}
+        df_out = shopee_expedicao.processar_dataframe_shopee(
+            df_bruto, mapa_ceps=mapa_ceps, data_referencia=datetime(2026, 12, 22, 15, 0)
+        )
+        r1 = df_out[df_out["Tracking Number"] == "BR260000000101A"].iloc[0]
+        r2 = df_out[df_out["Tracking Number"] == "BR260000000102B"].iloc[0]
+        r3 = df_out[df_out["Tracking Number"] == "BR260000000103C"].iloc[0]
+        self.assertEqual(r1["aging"], 0)
+        self.assertEqual(r1["aging_chegada"], 4)
+        self.assertEqual(r1["Base_Envio"], "JML")
+        self.assertEqual(r2["aging"], 3)
+        self.assertEqual(r3["aging"], 5)
+        self.assertEqual(r3["Base_Envio"], "SNB")
+
+        html_sp = shopee_expedicao._montar_html_em_rota_shopee(df_out, "TESTE SHOPEE")
+        self.assertIn(">0d<", html_sp)
+        self.assertIn(">3d<", html_sp)
+        self.assertIn(">5d<", html_sp)
+        self.assertIn("ag-5p", html_sp)
+        # Motorista atrasado aparece antes do motorista 0d na mesma cidade
+        self.assertLess(html_sp.index("MOTORISTA_ATRASADO"), html_sp.index("MOTORISTA_ATIVO"))
 
 
 if __name__ == "__main__":

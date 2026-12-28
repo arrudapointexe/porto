@@ -2,6 +2,7 @@ import glob
 import os
 import re
 import sys
+import time
 import zipfile
 from datetime import datetime
 
@@ -39,7 +40,6 @@ MAPEAMENTO_STATUS_SHOPEE = {
 
 ROTAS_SHOPEE = {
     "Joao_Monlevade": ["João Monlevade"],
-    "Barao_SB_Catas": ["Barão de Cocais", "Santa Bárbara", "Catas Altas"],
     "Interior": [
         "Nova Era",
         "Bela Vista de Minas",
@@ -51,10 +51,20 @@ ROTAS_SHOPEE = {
         "Alvinópolis",
         "Dom Silvério",
         "Bom Jesus do Amparo",
+        "Nova União",
         "Sem-Peixe",
         "Sem Peixe",
     ],
+    "Barao_SB_Catas": ["Barão de Cocais", "Santa Bárbara", "Catas Altas"],
 }
+
+BASE_POR_ROTA_SHOPEE = {
+    "Joao_Monlevade": "JML",
+    "Interior": "JML",
+    "Barao_SB_Catas": "SNB",
+}
+
+ORDEM_STATUS_SHOPEE = ["Em Rota", "Ocorrência", "Expedir", "Em Base"]
 
 
 def _normalizar_chave(texto):
@@ -150,10 +160,20 @@ def processar_dataframe_shopee(df_bruto, mapa_ceps=None, data_referencia=None):
     col_status = _encontrar_coluna(df, ["Status", "Order Status"], ["status"])
     col_rec_time = _encontrar_coluna(
         df,
-        ["Current Station Received Time", "Received Time", "Hora de Recebimento na Estação Atual"],
+        ["Current Station Received Time", "Hora de Recebimento na Estação Atual", "Received Time"],
         ["current station received", "received time", "recebimento"],
     )
-    col_deliv_time = _encontrar_coluna(df, ["Delivering Time"], ["delivering time"])
+    col_rec_fallback = (
+        _encontrar_coluna(
+            df.drop(columns=[col_rec_time]),
+            ["Received Time"],
+            ["received time"],
+        )
+        if col_rec_time
+        else None
+    )
+    col_deliv_time = _encontrar_coluna(df, ["Delivering Time", "Horário de Entrega"], ["delivering time"])
+    col_onhold_time = _encontrar_coluna(df, ["OnHold Time", "On Hold Time"], ["onhold time", "on hold time"])
     col_attempts = _encontrar_coluna(df, ["Delivery Attempts"], ["delivery attempts", "tentativas"])
     col_onhold_reason = _encontrar_coluna(df, ["OnHoldReason", "OnHold Reason"], ["onholdreason", "onhold reason"])
     col_sla_date = _encontrar_coluna(df, ["SLA Target Date"], ["sla target"])
@@ -194,16 +214,27 @@ def processar_dataframe_shopee(df_bruto, mapa_ceps=None, data_referencia=None):
 
     df["Cidade"] = df["Cidade"].replace("", "OUTROS_CEPS")
 
-    # Calcula Aging (dias desde recebimento na estação atual)
+    # Mapeia Base_Envio (SNB para Barão/SB/Catas Altas; JML para Monlevade + Interior incluindo São Gonçalo)
+    snb_norm = {_normalizar_chave(c) for c in ROTAS_SHOPEE["Barao_SB_Catas"]}
+    df["Base_Envio"] = df["Cidade"].apply(lambda c: "SNB" if _normalizar_chave(c) in snb_norm else "JML")
+
+    # Calcula Aging (dias sem movimentar) usando a ÚLTIMA movimentação real entre:
+    # Delivering Time, OnHold Time, Current Station Received Time e Received Time.
     hoje_ref = pd.Timestamp(data_referencia or datetime.now()).normalize()
-    if col_rec_time:
-        dt_rec = _parsear_datas_shopee(df[col_rec_time])
-        df["Data_Recebimento"] = dt_rec.dt.strftime("%d/%m/%Y %H:%M").fillna("")
-        aging_dias = (hoje_ref - dt_rec.dt.normalize()).dt.days
-        df["aging"] = aging_dias.clip(lower=0).fillna(0).astype(int)
-    else:
-        df["Data_Recebimento"] = ""
-        df["aging"] = 0
+    dt_rec = _parsear_datas_shopee(df[col_rec_time]) if col_rec_time else pd.Series(pd.NaT, index=df.index)
+    dt_rec_fb = _parsear_datas_shopee(df[col_rec_fallback]) if col_rec_fallback else pd.Series(pd.NaT, index=df.index)
+    dt_rec_efetiva = dt_rec.fillna(dt_rec_fb)
+
+    dt_deliv = _parsear_datas_shopee(df[col_deliv_time]) if col_deliv_time else pd.Series(pd.NaT, index=df.index)
+    dt_onhold = _parsear_datas_shopee(df[col_onhold_time]) if col_onhold_time else pd.Series(pd.NaT, index=df.index)
+
+    df_datas_mov = pd.concat([dt_rec_efetiva, dt_deliv, dt_onhold], axis=1)
+    dt_ultima_mov = df_datas_mov.max(axis=1)
+
+    df["Data_Recebimento"] = dt_rec_efetiva.dt.strftime("%d/%m/%Y %H:%M").fillna("")
+    df["Ultima_Movimentacao"] = dt_ultima_mov.dt.strftime("%d/%m/%Y %H:%M").fillna("")
+    df["aging_chegada"] = (hoje_ref - dt_rec_efetiva.dt.normalize()).dt.days.clip(lower=0).fillna(0).astype(int)
+    df["aging"] = (hoje_ref - dt_ultima_mov.dt.normalize()).dt.days.clip(lower=0).fillna(0).astype(int)
 
     df["Status_Original"] = df[col_status].astype(str).str.strip()
     df["Status"] = df["Status_Original"].replace(MAPEAMENTO_STATUS_SHOPEE)
@@ -217,6 +248,7 @@ def processar_dataframe_shopee(df_bruto, mapa_ceps=None, data_referencia=None):
     out = pd.DataFrame({
         "Tracking Number": df[col_br].astype(str).str.strip(),
         "Base": "XPT-JML",
+        "Base_Envio": df["Base_Envio"],
         "Cidade": df["Cidade"].astype(str).str.strip(),
         "CEP": df["CEP"],
         "Motorista": df["Motorista"],
@@ -224,8 +256,11 @@ def processar_dataframe_shopee(df_bruto, mapa_ceps=None, data_referencia=None):
         "Status": df["Status"],
         "Status_Original": df["Status_Original"],
         "Data_Recebimento": df["Data_Recebimento"],
+        "Ultima_Movimentacao": df["Ultima_Movimentacao"],
         "aging": df["aging"],
+        "aging_chegada": df["aging_chegada"],
         "Delivering Time": df[col_deliv_time].fillna("").astype(str).str.strip() if col_deliv_time else "",
+        "OnHold Time": df[col_onhold_time].fillna("").astype(str).str.strip() if col_onhold_time else "",
         "Tentativas": df[col_attempts].fillna("0").astype(str).str.strip() if col_attempts else "0",
         "Motivo Ocorrencia": df[col_onhold_reason].fillna("").astype(str).str.strip() if col_onhold_reason else "",
         "SLA Target": df[col_sla_date].fillna("").astype(str).str.strip() if col_sla_date else "",
@@ -255,55 +290,76 @@ def baixar_planilha_shopee_expedicao():
             pass
 
     _pausar_worker_spx()
+    time.sleep(1.5)
 
     with sync_playwright() as p:
         with sessao_shopee(p, user_data_dir=USER_DATA_DIR, headless_fallback=True) as page:
             page.set_default_navigation_timeout(60000)
-            print("[SHOPEE EXP] 🌐 Acessando portal SPX...")
-            page.goto("https://spx.shopee.com.br/#/index", wait_until="domcontentloaded")
+            try:
+                print("[SHOPEE EXP] 🌐 Acessando Rastreio de Pedidos SPX...")
+                page.goto("https://spx.shopee.com.br/#/orderTracking", wait_until="domcontentloaded")
 
-            menu_pedidos = page.locator("span.sub-menu-title", has_text="Pedidos").first
-            menu_pedidos.wait_for(state="visible", timeout=60000)
-            menu_pedidos.click()
+                btn_exportar = page.locator("button", has_text="Exportar").first
+                try:
+                    btn_exportar.wait_for(state="visible", timeout=25000)
+                except Exception:
+                    page.goto("https://spx.shopee.com.br/#/index", wait_until="domcontentloaded")
+                    menu_pedidos = page.locator("span.sub-menu-title", has_text="Pedidos").first
+                    menu_pedidos.wait_for(state="visible", timeout=60000)
+                    menu_pedidos.click()
+                    submenu_rastreio = page.locator("a[title='Rastreio de pedidos']").first
+                    submenu_rastreio.wait_for(state="visible", timeout=15000)
+                    submenu_rastreio.click()
+                    btn_exportar.wait_for(state="visible", timeout=60000)
 
-            submenu_rastreio = page.locator("a[title='Rastreio de pedidos']").first
-            submenu_rastreio.wait_for(state="visible", timeout=15000)
-            submenu_rastreio.click()
+                item_avancado = page.locator("div.ssc-dropdown-item", has_text="Exportar Pedido Avançado").first
+                btn_exportar.hover()
+                try:
+                    item_avancado.wait_for(state="visible", timeout=4000)
+                except Exception:
+                    btn_exportar.click()
+                    item_avancado.wait_for(state="visible", timeout=10000)
+                item_avancado.click()
 
-            btn_exportar = page.locator("button", has_text="Exportar").first
-            btn_exportar.wait_for(state="visible", timeout=60000)
-            btn_exportar.hover()
-            page.locator("div.ssc-dropdown-item", has_text="Exportar Pedido Avançado").click()
+                page.locator("div.s-tree-node__content").first.wait_for(state="visible", timeout=20000)
+                for st_nome in ("Delivering", "OnHold", "Hub_Assigned", "Hub_Assigning", "Hub_Received"):
+                    linha_st = page.locator("div.s-tree-node__content").filter(
+                        has=page.locator(f"span.ssc-tree-node__label:text-is('{st_nome}')")
+                    )
+                    if linha_st.count() > 0:
+                        linha_st.first.locator("label.ssc-checkbox-wrapper").click()
 
-            for st_nome in ("Delivering", "OnHold", "Hub_Assigned", "Hub_Assigning", "Hub_Received"):
-                linha_st = page.locator("div.s-tree-node__content").filter(
-                    has=page.locator(f"span.ssc-tree-node__label:text-is('{st_nome}')")
-                )
-                linha_st.locator("label.ssc-checkbox-wrapper").click()
+                conta_div = page.locator("div.ssc-form-item", has_text="Conta do pedido:")
+                if conta_div.count() > 0:
+                    conta_div.first.locator("span.ssc-tree-node__label", has_text="All").first.click()
+                page.locator("button.ssc-btn-type-primary", has_text="Confirmar").first.click()
 
-            conta_div = page.locator("div.ssc-form-item", has_text="Conta do pedido:")
-            conta_div.locator("span.ssc-tree-node__label", has_text="All").first.click()
-            page.locator("button.ssc-btn-type-primary", has_text="Confirmar").click()
+                page.wait_for_timeout(3000)
+                print("[SHOPEE EXP] ⏳ Aguardando SPX gerar Forward Order...")
+                tarefa_row = page.locator("div.task-row", has_text="Forward Order").first
+                botao_baixar = tarefa_row.locator("button", has_text="Baixar")
+                botao_baixar.wait_for(state="visible", timeout=300000)
 
-            print("[SHOPEE EXP] ⏳ Aguardando SPX gerar Forward Order...")
-            tarefa_row = page.locator("div.task-row", has_text="Forward Order").first
-            botao_baixar = tarefa_row.locator("button", has_text="Baixar")
-            botao_baixar.wait_for(state="visible", timeout=300000)
+                with page.expect_download() as dl_info:
+                    botao_baixar.click()
+                download = dl_info.value
+                caminho_arq = os.path.join(DOWNLOAD_DIR, download.suggested_filename)
+                download.save_as(caminho_arq)
 
-            with page.expect_download() as dl_info:
-                botao_baixar.click()
-            download = dl_info.value
-            caminho_arq = os.path.join(DOWNLOAD_DIR, download.suggested_filename)
-            download.save_as(caminho_arq)
+                if caminho_arq.lower().endswith(".zip"):
+                    with zipfile.ZipFile(caminho_arq, "r") as zf:
+                        zf.extractall(DOWNLOAD_DIR)
+                    arqs = glob.glob(os.path.join(DOWNLOAD_DIR, "*.xlsx")) + glob.glob(os.path.join(DOWNLOAD_DIR, "*.csv"))
+                    caminho_arq = max(arqs, key=os.path.getmtime) if arqs else caminho_arq
 
-            if caminho_arq.lower().endswith(".zip"):
-                with zipfile.ZipFile(caminho_arq, "r") as zf:
-                    zf.extractall(DOWNLOAD_DIR)
-                arqs = glob.glob(os.path.join(DOWNLOAD_DIR, "*.xlsx")) + glob.glob(os.path.join(DOWNLOAD_DIR, "*.csv"))
-                caminho_arq = max(arqs, key=os.path.getmtime) if arqs else caminho_arq
-
-            print(f"[SHOPEE EXP] ✅ Arquivo baixado: {os.path.basename(caminho_arq)}")
-            return caminho_arq
+                print(f"[SHOPEE EXP] ✅ Arquivo baixado: {os.path.basename(caminho_arq)}")
+                return caminho_arq
+            except Exception as e:
+                try:
+                    page.screenshot(path=os.path.join(DIRETORIO_BASE, "error_shopee_expedicao.png"))
+                except Exception:
+                    pass
+                raise e
 
 
 def sincronizar_shopee_google_sheets(df_shopee):
@@ -381,132 +437,218 @@ def carregar_shopee_consolidado():
     return pd.DataFrame()
 
 
-def _faixa_aging_shopee(dias):
-    d = int(dias or 0)
-    if d <= 0:
-        return "D0"
-    if d == 1:
-        return "D1"
-    if d == 2:
-        return "D2"
-    return "D3+"
+def _bucket_aging_shopee(dias, cap=7):
+    try:
+        d = int(float(dias))
+    except Exception:
+        d = 0
+    if d < 0:
+        d = 0
+    return cap if d >= cap else d
 
 
-def _montar_html_em_rota_shopee(df_rota, titulo):
-    """Monta tabela HTML compacta Em Rota Shopee por Motorista x Aging (D0, D1, D2, D3+)."""
-    df_em_rota = df_rota[df_rota["Status"] == "Em Rota"].copy()
-    if df_em_rota.empty:
+def _classe_celula_aging_shopee(ag, val):
+    if not val or val <= 0:
+        return ""
+    if ag == 0:
+        return "ag-0"
+    if ag == 1:
+        return "ag-1"
+    if ag == 2:
+        return "ag-2"
+    if ag in (3, 4):
+        return "ag-34"
+    return "ag-5p"
+
+
+def _montar_html_em_rota_shopee(df_rota, titulo, subtitulo_base="", cap_dias=7):
+    """
+    Monta tabela HTML de Aging da Latência Shopee (colunas 0d, 1d, 2d, ..., 7d+ sem movimentar),
+    agrupada por Status -> Cidade -> Motorista, ordenando e destacando os mais atrasados.
+    """
+    df_ativos = df_rota[df_rota["Status"].isin(ORDEM_STATUS_SHOPEE)].copy()
+    if df_ativos.empty:
         return ""
 
-    df_em_rota["Faixa"] = df_em_rota["aging"].apply(_faixa_aging_shopee)
-    faixas = ["D0", "D1", "D2", "D3+"]
-
-    pt = pd.pivot_table(
-        df_em_rota,
-        values="Tracking Number",
-        index=["Cidade", "Motorista"],
-        columns="Faixa",
-        aggfunc="count",
-        fill_value=0,
+    df_ativos["aging_num"] = pd.to_numeric(df_ativos["aging"], errors="coerce").fillna(0).clip(lower=0).astype(int)
+    df_ativos["aging_col"] = df_ativos["aging_num"].apply(lambda x: _bucket_aging_shopee(x, cap=cap_dias))
+    df_ativos["Motorista"] = (
+        df_ativos["Motorista"]
+        .fillna("(Na Base / Sem Motorista)")
+        .astype(str)
+        .str.strip()
+        .replace({"": "(Na Base / Sem Motorista)", "(Sem Motorista)": "(Na Base / Sem Motorista)"})
     )
-    for f in faixas:
-        if f not in pt.columns:
-            pt[f] = 0
-    pt = pt[faixas]
-    pt["Total"] = pt.sum(axis=1)
+
+    agings_presentes = {int(x) for x in df_ativos["aging_col"].dropna().unique()}
+    agings_presentes.add(0)
+    agings = sorted(agings_presentes)
+    agings_desc = sorted(agings, reverse=True)
+
+    grouped = df_ativos.groupby(["Status", "Cidade", "Motorista", "aging_col"]).size().reset_index(name="count")
 
     hora_str = datetime.now().strftime("%d/%m %H:%M")
-    totais_gerais = {f: int(pt[f].sum()) for f in faixas}
-    total_tudo = int(pt["Total"].sum())
-    qtd_base = int((df_rota["Status"].isin(["Em Base", "Expedir"])).sum())
-    qtd_ocor = int((df_rota["Status"] == "Ocorrência").sum())
+    total_tudo = int(len(df_ativos))
+    qtd_rota = int((df_ativos["Status"] == "Em Rota").sum())
+    qtd_base = int(df_ativos["Status"].isin(["Em Base", "Expedir"]).sum())
+    qtd_ocor = int((df_ativos["Status"] == "Ocorrência").sum())
+    qtd_0d = int((df_ativos["aging_num"] == 0).sum())
+    qtd_2p = int((df_ativos["aging_num"] >= 2).sum())
+    qtd_4p = int((df_ativos["aging_num"] >= 4).sum())
 
-    html = f"""
-    <!DOCTYPE html>
-    <html>
-    <head>
-        <meta charset="utf-8" />
-        <style>
-            body {{ margin: 0; padding: 12px; background: #0f172a; font-family: 'Segoe UI', Calibri, Arial, sans-serif; }}
-            #card {{ display: inline-block; min-width: 680px; background: #ffffff; border-radius: 10px; overflow: hidden; box-shadow: 0 4px 16px rgba(0,0,0,0.25); }}
-            .hdr {{ background: linear-gradient(90deg, #ee4d2d, #ff6b35); color: #fff; padding: 12px 16px; display: flex; justify-content: space-between; align-items: center; }}
-            .hdr-title {{ font-size: 18px; font-weight: 700; }}
-            .hdr-sub {{ font-size: 12px; opacity: 0.92; }}
-            .strip {{ background: #fff7ed; color: #9a3412; padding: 7px 16px; font-size: 13px; font-weight: 600; border-bottom: 1px solid #fed7aa; }}
-            table {{ width: 100%; border-collapse: collapse; font-size: 13.5px; }}
-            th {{ background: #1e293b; color: #fff; padding: 7px 8px; text-align: right; }}
-            th.left {{ text-align: left; padding-left: 14px; }}
-            td {{ padding: 5px 8px; border-bottom: 1px solid #e2e8f0; text-align: right; color: #0f172a; }}
-            td.left {{ text-align: left; }}
-            tr.cid td {{ background: #ffedd5; font-weight: 700; color: #7c2d12; padding-left: 14px; }}
-            tr.mot td.left {{ padding-left: 28px; }}
-            td.crit {{ color: #dc2626; font-weight: 700; }}
-            tr.tot td {{ background: #1e293b; color: #fff; font-weight: 700; padding: 8px; }}
-            tr.tot td.left {{ padding-left: 14px; }}
-        </style>
-    </head>
-    <body>
-        <div id="card">
-            <div class="hdr">
-                <div class="hdr-title">🟧 SHOPEE EM ROTA + AGING — {titulo}</div>
-                <div class="hdr-sub">{hora_str}</div>
-            </div>
-            <div class="strip">
-                🚚 Em Rota: {total_tudo} &nbsp;|&nbsp; 📦 Em Base/Expedir: {qtd_base} &nbsp;|&nbsp; ⚠️ Ocorrência: {qtd_ocor} &nbsp;|&nbsp; 🔥 Críticos (D2+): {totais_gerais['D2'] + totais_gerais['D3+']}
-            </div>
-            <table>
-                <thead>
-                    <tr>
-                        <th class="left">CIDADE / MOTORISTA</th>
-                        <th style="width:55px;">D0</th>
-                        <th style="width:55px;">D1</th>
-                        <th style="width:55px;">D2</th>
-                        <th style="width:55px;">D3+</th>
-                        <th style="width:72px;">Total</th>
-                    </tr>
-                </thead>
-                <tbody>
-    """
+    largura_min = max(680, 420 + len(agings) * 56)
 
-    for cidade in sorted(df_em_rota["Cidade"].unique()):
-        if cidade not in pt.index.get_level_values(0):
+    html = f"""<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8" />
+    <style>
+        body {{ margin: 0; padding: 12px; background: #0f172a; font-family: 'Segoe UI', Calibri, Arial, sans-serif; }}
+        #card {{ display: inline-block; min-width: {largura_min}px; background: #ffffff; border-radius: 10px; overflow: hidden; box-shadow: 0 4px 18px rgba(0,0,0,0.28); }}
+        .hdr {{ background: linear-gradient(90deg, #ee4d2d, #ff6b35); color: #fff; padding: 12px 16px; display: flex; justify-content: space-between; align-items: center; gap: 24px; }}
+        .hdr-title {{ font-size: 16.5px; font-weight: 800; }}
+        .hdr-sub {{ font-size: 12px; opacity: 0.94; white-space: nowrap; }}
+        .strip {{ background: #fff7ed; color: #7c2d12; padding: 8px 16px; font-size: 12.5px; font-weight: 600; border-bottom: 1px solid #fed7aa; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }}
+        .pill {{ padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 700; }}
+        .pill-ok {{ background: #dcfce7; color: #166534; }}
+        .pill-orange {{ background: #ffedd5; color: #c2410c; }}
+        .pill-crit {{ background: #dc2626; color: #ffffff; }}
+        .legenda {{ background: #ffffff; color: #475569; padding: 5px 16px; font-size: 11px; border-bottom: 1px solid #e2e8f0; }}
+        table {{ width: 100%; border-collapse: collapse; font-size: 13px; }}
+        th {{ background: #1e293b; color: #fff; padding: 7px 6px; text-align: center; font-weight: 700; }}
+        th.left {{ text-align: left; padding-left: 14px; }}
+        th.th-warn {{ background: #713f12; }}
+        th.th-orange {{ background: #9a3412; }}
+        th.th-crit {{ background: #991b1b; }}
+        td {{ padding: 5px 6px; border-bottom: 1px solid #e2e8f0; text-align: center; color: #0f172a; }}
+        td.left {{ text-align: left; white-space: nowrap; }}
+        tr.st-row td {{ background: #ffedd5; color: #9a3412; font-weight: 800; border-top: 2px solid #fdba74; }}
+        tr.st-row td.left {{ padding-left: 10px; }}
+        tr.cid-row td {{ background: #f8fafc; font-weight: 700; color: #0f172a; }}
+        tr.cid-row td.left {{ padding-left: 22px; }}
+        tr.mot-row td.left {{ padding-left: 36px; font-weight: 500; }}
+        tr.mot-crit {{ background: #fff5f5; }}
+        tr.mot-crit td.left {{ color: #991b1b; font-weight: 700; }}
+        tr.mot-warn {{ background: #fffbeb; }}
+        tr.mot-warn td.left {{ color: #92400e; font-weight: 600; }}
+        td.ag-0 {{ background: #f0fdf4; color: #166534; font-weight: 600; }}
+        td.ag-1 {{ background: #fef9c3; color: #854d0e; font-weight: 700; }}
+        td.ag-2 {{ background: #ffedd5; color: #c2410c; font-weight: 800; }}
+        td.ag-34 {{ background: #fee2e2; color: #b91c1c; font-weight: 800; }}
+        td.ag-5p {{ background: #dc2626; color: #ffffff; font-weight: 800; border-radius: 3px; }}
+        td.tot-col {{ font-weight: 800; background: #f8fafc; border-left: 1px solid #cbd5e1; }}
+        tr.tot td {{ background: #1e293b; color: #fff; font-weight: 800; padding: 8px 6px; }}
+        tr.tot td.left {{ padding-left: 14px; }}
+    </style>
+</head>
+<body>
+    <div id="card">
+        <div class="hdr">
+            <div class="hdr-title">🟧 SHOPEE AGING LATÊNCIA — {titulo}</div>
+            <div class="hdr-sub">{subtitulo_base + ' • ' if subtitulo_base else ''}{hora_str}</div>
+        </div>
+        <div class="strip">
+            <span>🚚 Em Rota: <b>{qtd_rota}</b></span>
+            <span>📦 Base/Expedir: <b>{qtd_base}</b></span>
+            <span>⚠️ Ocorrência: <b>{qtd_ocor}</b></span>
+            <span class="pill pill-ok">0d (Hoje): {qtd_0d}</span>
+            <span class="pill pill-orange">2d+: {qtd_2p}</span>
+            <span class="pill pill-crit">🔥 4d+: {qtd_4p}</span>
+        </div>
+        <div class="legenda">
+            Colunas = <b>dias sem movimentar</b> (último Delivering/OnHold/Recebimento) • Mais atrasados no topo (🔥 = 4d+ | ⚠️ = 2d–3d)
+        </div>
+        <table>
+            <thead>
+                <tr>
+                    <th class="left">STATUS / CIDADE / MOTORISTA</th>
+"""
+
+    for ag in agings:
+        th_cls = ""
+        if ag == 1:
+            th_cls = "th-warn"
+        elif ag == 2:
+            th_cls = "th-orange"
+        elif ag >= 3:
+            th_cls = "th-crit"
+        rot = f"{cap_dias}d+" if ag >= cap_dias else f"{ag}d"
+        html += f"<th class='{th_cls}' style='width:50px;'>{rot}</th>"
+    html += "<th style='width:68px;'>Total</th></tr></thead><tbody>"
+
+    def _chave_ord(cnts):
+        return tuple(int(cnts.get(ag, 0)) for ag in agings_desc) + (sum(int(cnts.get(ag, 0)) for ag in agings_desc),)
+
+    totais_gerais = {ag: 0 for ag in agings}
+
+    for status in ORDEM_STATUS_SHOPEE:
+        df_st = grouped[grouped["Status"] == status]
+        if df_st.empty:
             continue
-        sub = pt.loc[cidade].sort_values(by=["D3+", "D2", "Total"], ascending=False)
-        cid_tot = {f: int(sub[f].sum()) for f in faixas}
-        cid_sum = int(sub["Total"].sum())
-        html += (
-            f"<tr class='cid'><td class='left'>📍 {cidade}</td>"
-            f"<td>{cid_tot['D0'] or ''}</td>"
-            f"<td>{cid_tot['D1'] or ''}</td>"
-            f"<td class='{'crit' if cid_tot['D2'] else ''}'>{cid_tot['D2'] or ''}</td>"
-            f"<td class='{'crit' if cid_tot['D3+'] else ''}'>{cid_tot['D3+'] or ''}</td>"
-            f"<td>{cid_sum}</td></tr>"
-        )
-        for mot, row in sub.iterrows():
-            d0, d1, d2, d3, tot = int(row["D0"]), int(row["D1"]), int(row["D2"]), int(row["D3+"]), int(row["Total"])
-            html += (
-                f"<tr class='mot'><td class='left'>{mot}</td>"
-                f"<td>{d0 or ''}</td>"
-                f"<td>{d1 or ''}</td>"
-                f"<td class='{'crit' if d2 else ''}'>{d2 or ''}</td>"
-                f"<td class='{'crit' if d3 else ''}'>{d3 or ''}</td>"
-                f"<td><b>{tot}</b></td></tr>"
-            )
+        st_cnt = {ag: int(df_st[df_st["aging_col"] == ag]["count"].sum()) for ag in agings}
+        st_sum = sum(st_cnt.values())
+        for ag in agings:
+            totais_gerais[ag] += st_cnt[ag]
 
-    html += (
-        f"<tr class='tot'><td class='left'>TOTAL EM ROTA</td>"
-        f"<td>{totais_gerais['D0']}</td>"
-        f"<td>{totais_gerais['D1']}</td>"
-        f"<td>{totais_gerais['D2']}</td>"
-        f"<td>{totais_gerais['D3+']}</td>"
-        f"<td>{total_tudo}</td></tr>"
-        f"</tbody></table></div></body></html>"
-    )
+        html += f"<tr class='st-row'><td class='left'>▸ {status}</td>"
+        for ag in agings:
+            v = st_cnt[ag]
+            cls = _classe_celula_aging_shopee(ag, v) if ag >= 2 else ""
+            html += f"<td class='{cls}'>{v if v > 0 else ''}</td>"
+        html += f"<td>{st_sum}</td></tr>"
+
+        cids_info = []
+        for cidade in df_st["Cidade"].unique():
+            df_c = df_st[df_st["Cidade"] == cidade]
+            c_cnt = {ag: int(df_c[df_c["aging_col"] == ag]["count"].sum()) for ag in agings}
+            cids_info.append((cidade, c_cnt, df_c))
+        cids_info.sort(key=lambda it: _chave_ord(it[1]), reverse=True)
+
+        for cidade, c_cnt, df_c in cids_info:
+            c_sum = sum(c_cnt.values())
+            html += f"<tr class='cid-row'><td class='left'>📍 {cidade}</td>"
+            for ag in agings:
+                v = c_cnt[ag]
+                cls = _classe_celula_aging_shopee(ag, v) if ag >= 2 else ""
+                html += f"<td class='{cls}'>{v if v > 0 else ''}</td>"
+            html += f"<td>{c_sum}</td></tr>"
+
+            mots_info = []
+            for mot in df_c["Motorista"].unique():
+                df_m = df_c[df_c["Motorista"] == mot]
+                m_cnt = {ag: int(df_m[df_m["aging_col"] == ag]["count"].sum()) for ag in agings}
+                mots_info.append((mot, m_cnt))
+            mots_info.sort(key=lambda it: _chave_ord(it[1]), reverse=True)
+
+            for mot, m_cnt in mots_info:
+                m_sum = sum(m_cnt.values())
+                tem_4p = any(m_cnt.get(ag, 0) > 0 for ag in agings if ag >= 4)
+                tem_2_3 = any(m_cnt.get(ag, 0) > 0 for ag in agings if ag in (2, 3))
+                row_cls = "mot-row"
+                icone = ""
+                if tem_4p:
+                    row_cls += " mot-crit"
+                    icone = "🔥 "
+                elif tem_2_3:
+                    row_cls += " mot-warn"
+                    icone = "⚠️ "
+
+                html += f"<tr class='{row_cls}'><td class='left'>{icone}{mot}</td>"
+                for ag in agings:
+                    v = m_cnt[ag]
+                    cls = _classe_celula_aging_shopee(ag, v)
+                    html += f"<td class='{cls}'>{v if v > 0 else ''}</td>"
+                html += f"<td class='tot-col'>{m_sum}</td></tr>"
+
+    html += "<tr class='tot'><td class='left'>TOTAL GERAL</td>"
+    for ag in agings:
+        html += f"<td>{totais_gerais[ag]}</td>"
+    html += f"<td>{total_tudo}</td></tr></tbody></table></div></body></html>"
     return html
 
 
 def gerar_prints_em_rota_shopee(df_shopee=None):
-    """Gera prints PNG de Em Rota + Aging da Shopee por região para envio no WhatsApp."""
+    """Gera prints PNG de Aging da Latência Shopee (0d..7d+ sem movimentar) separados por base/região."""
     df = df_shopee if df_shopee is not None else carregar_shopee_consolidado()
     if df.empty:
         return [], "Sem dados consolidados da Shopee."
@@ -514,15 +656,22 @@ def gerar_prints_em_rota_shopee(df_shopee=None):
     imagens = []
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
-        page = browser.new_page(viewport={"width": 1200, "height": 1600})
+        page = browser.new_page(viewport={"width": 1280, "height": 2400})
         try:
             for nome_rota, cidades in ROTAS_SHOPEE.items():
                 cidades_norm = {_normalizar_chave(c) for c in cidades}
                 df_reg = df[df["Cidade"].apply(_normalizar_chave).isin(cidades_norm)]
-                if df_reg.empty or (df_reg["Status"] == "Em Rota").sum() == 0:
+                df_reg_ativos = df_reg[df_reg["Status"].isin(ORDEM_STATUS_SHOPEE)]
+                if df_reg_ativos.empty:
                     continue
-                titulo = nome_rota.replace("_", " ").upper()
-                html = _montar_html_em_rota_shopee(df_reg, titulo)
+                base_rota = BASE_POR_ROTA_SHOPEE.get(nome_rota, "JML")
+                titulo_map = {
+                    "Joao_Monlevade": "JML LOCAL (JOÃO MONLEVADE)",
+                    "Interior": "JML INTERIOR (INCL. SÃO GONÇALO)",
+                    "Barao_SB_Catas": "SNB (SANTA BÁRBARA / BARÃO / CATAS ALTAS)",
+                }
+                titulo = titulo_map.get(nome_rota, nome_rota.replace("_", " ").upper())
+                html = _montar_html_em_rota_shopee(df_reg_ativos, titulo, subtitulo_base=f"Base {base_rota}")
                 if not html:
                     continue
                 caminho_png = os.path.join(DIRETORIO_BASE, f"em_rota_shopee_{nome_rota}.png")

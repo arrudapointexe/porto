@@ -18,12 +18,18 @@ from config import (
     CHAT_ID_GP_SNB,
 )
 from gerar_vencimentos import gerar_imagens_vencimentos
-from shopee_expedicao import atualizar_expedicao_shopee, gerar_prints_em_rota_shopee
+from shopee_expedicao import (
+    BASE_POR_ROTA_SHOPEE,
+    atualizar_expedicao_shopee,
+    gerar_prints_em_rota_shopee,
+)
 from termometro_operacao import (
     analisar_termometro,
     formatar_termometro_whatsapp,
     registrar_snapshot_imile,
     registrar_snapshot_shopee,
+    resumir_aging_imile,
+    resumir_aging_shopee,
 )
 
 WHATSAPP_API_URL = os.getenv("WHATSAPP_API_URL", "http://127.0.0.1:3001").rstrip("/")
@@ -117,7 +123,9 @@ def executar_envio_horario_suporte(usar_shopee_local=False, baixar_shopee=True):
 
             for (base, destino), lista_imgs in por_base.items():
                 analise_b = analisar_termometro("imile", base=base)
-                txt_termometro = formatar_termometro_whatsapp(analise_b, f"iMile {base}")
+                resumo_ag_b = resumir_aging_imile(base=base)
+                titulo_base = "iMile JML (+ São Gonçalo)" if base == "JML" else f"iMile {base}"
+                txt_termometro = formatar_termometro_whatsapp(analise_b, titulo_base, resumo_aging=resumo_ag_b)
                 for idx_img, img_path in enumerate(lista_imgs):
                     legenda = txt_termometro if idx_img == len(lista_imgs) - 1 else ""
                     ok, info = _enviar_imagem_wpp(destino, img_path, caption=legenda)
@@ -146,16 +154,31 @@ def executar_envio_horario_suporte(usar_shopee_local=False, baixar_shopee=True):
             txt_termometro_sp = formatar_termometro_whatsapp(analise_sp, "Shopee SPX")
 
             if imagens_shopee:
-                for idx_sp, (nome_rota, img_path) in enumerate(imagens_shopee):
-                    legenda = txt_termometro_sp if idx_sp == len(imagens_shopee) - 1 else f"🟧 *Shopee Em Rota + Aging — {nome_rota.replace('_', ' ')}*"
-                    ok, info = _enviar_imagem_wpp(CHAT_ID_GP_SHOPEE, img_path, caption=legenda)
-                    if ok:
-                        envios_shopee += 1
-                    else:
-                        erros.append(f"Shopee {nome_rota}: {info}")
-                    time.sleep(0.8)
+                por_base_sp = {}
+                for nome_rota, img_path in imagens_shopee:
+                    base_sp = BASE_POR_ROTA_SHOPEE.get(nome_rota, "JML")
+                    por_base_sp.setdefault(base_sp, []).append((nome_rota, img_path))
+
+                for base_sp, lista_sp in por_base_sp.items():
+                    analise_sp_b = analisar_termometro("shopee", base=base_sp)
+                    resumo_ag_sp = resumir_aging_shopee(df_shopee, base=base_sp)
+                    titulo_sp = f"Shopee SPX — Base {base_sp}"
+                    txt_base_sp = formatar_termometro_whatsapp(analise_sp_b, titulo_sp, resumo_aging=resumo_ag_sp)
+                    for idx_sp, (nome_rota, img_path) in enumerate(lista_sp):
+                        legenda = (
+                            txt_base_sp
+                            if idx_sp == len(lista_sp) - 1
+                            else f"🟧 *Shopee Aging Latência ({base_sp}) — {nome_rota.replace('_', ' ')}*"
+                        )
+                        ok, info = _enviar_imagem_wpp(CHAT_ID_GP_SHOPEE, img_path, caption=legenda)
+                        if ok:
+                            envios_shopee += 1
+                        else:
+                            erros.append(f"Shopee {base_sp}/{nome_rota}: {info}")
+                        time.sleep(0.8)
             else:
-                # Mesmo sem pacotes Em Rota, manda o termômetro de resumo
+                resumo_ag_sp = resumir_aging_shopee(df_shopee)
+                txt_termometro_sp = formatar_termometro_whatsapp(analise_sp, "Shopee SPX", resumo_aging=resumo_ag_sp)
                 ok, info = _enviar_texto_wpp(CHAT_ID_GP_SHOPEE, txt_termometro_sp)
                 if ok:
                     envios_shopee += 1
