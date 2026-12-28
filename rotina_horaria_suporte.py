@@ -1,3 +1,4 @@
+import importlib
 import os
 import sys
 import time
@@ -17,6 +18,8 @@ from config import (
     CHAT_ID_GP_SHOPEE,
     CHAT_ID_GP_SNB,
 )
+import gerar_vencimentos
+importlib.reload(gerar_vencimentos)
 from gerar_vencimentos import gerar_imagens_vencimentos
 from shopee_expedicao import (
     BASE_POR_ROTA_SHOPEE,
@@ -111,8 +114,9 @@ def executar_envio_horario_suporte(usar_shopee_local=False, baixar_shopee=True):
     # 1. IMILE — AGING + TERMÔMETRO POR BASE
     # ==========================================================
     try:
+        importlib.reload(gerar_vencimentos)
         registrar_snapshot_imile()
-        imagens_imile, msg_imile = gerar_imagens_vencimentos()
+        imagens_imile, msg_imile = gerar_vencimentos.gerar_imagens_vencimentos()
         if imagens_imile:
             por_base = {}
             for img in imagens_imile:

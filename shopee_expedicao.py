@@ -298,6 +298,13 @@ def baixar_planilha_shopee_expedicao():
             try:
                 print("[SHOPEE EXP] 🌐 Acessando Rastreio de Pedidos SPX...")
                 page.goto("https://spx.shopee.com.br/#/orderTracking", wait_until="domcontentloaded")
+                page.wait_for_timeout(2500)
+
+                if page.locator("text=Automated access to this page is restricted").count() > 0:
+                    raise RuntimeError(
+                        "SPX bloqueou acesso automatizado ('Automated access to this page is restricted'). "
+                        "Exporte o Forward Order manualmente no navegador e salve em Downloads ou c:\\bots\\downloads_shopee (use /suporte_local)."
+                    )
 
                 btn_exportar = page.locator("button", has_text="Exportar").first
                 try:
@@ -389,18 +396,57 @@ def sincronizar_shopee_google_sheets(df_shopee):
         return False
 
 
+def _encontrar_ultimo_forward_local():
+    """Localiza o Forward Order mais recente em downloads_shopee ou na pasta Downloads do Windows."""
+    candidatos = []
+    pastas = [DOWNLOAD_DIR, os.path.join(os.path.expanduser("~"), "Downloads")]
+    padroes = [
+        "*forward*order*.csv",
+        "*forward*order*.xlsx",
+        "*forward*order*.zip",
+    ]
+    for pasta in pastas:
+        if not pasta or not os.path.isdir(pasta):
+            continue
+        if pasta == DOWNLOAD_DIR:
+            candidatos.extend(glob.glob(os.path.join(pasta, "*.csv")))
+            candidatos.extend(glob.glob(os.path.join(pasta, "*.xlsx")))
+            candidatos.extend(glob.glob(os.path.join(pasta, "*.zip")))
+        else:
+            for pad in padroes:
+                candidatos.extend(glob.glob(os.path.join(pasta, pad)))
+
+    if not candidatos:
+        return None
+    escolhido = max(candidatos, key=os.path.getmtime)
+    if escolhido.lower().endswith(".zip"):
+        os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+        with zipfile.ZipFile(escolhido, "r") as zf:
+            zf.extractall(DOWNLOAD_DIR)
+        extraidos = glob.glob(os.path.join(DOWNLOAD_DIR, "*.csv")) + glob.glob(os.path.join(DOWNLOAD_DIR, "*.xlsx"))
+        if extraidos:
+            return max(extraidos, key=os.path.getmtime)
+    return escolhido
+
+
 def atualizar_expedicao_shopee(usar_ultimo_download=False, sincronizar_sheets=True):
     """
-    Baixa (ou lê o último download) do Forward Order da Shopee, gera `shopee_consolidado.xlsx`
-    com coluna `aging` e retorna o DataFrame consolidado.
+    Baixa (ou lê o último download local em downloads_shopee/Downloads) do Forward Order da Shopee,
+    gera `shopee_consolidado.xlsx` com coluna `aging` (dias sem movimentar) e retorna o DataFrame.
     """
     caminho = None
     if usar_ultimo_download:
-        arqs = glob.glob(os.path.join(DOWNLOAD_DIR, "*.csv")) + glob.glob(os.path.join(DOWNLOAD_DIR, "*.xlsx"))
-        if arqs:
-            caminho = max(arqs, key=os.path.getmtime)
-    if not caminho:
-        caminho = baixar_planilha_shopee_expedicao()
+        caminho = _encontrar_ultimo_forward_local()
+    if not caminho and not usar_ultimo_download:
+        try:
+            caminho = baixar_planilha_shopee_expedicao()
+        except Exception as e:
+            fallback = _encontrar_ultimo_forward_local()
+            if fallback:
+                print(f"[SHOPEE EXP] ⚠️ Download automático bloqueado/falhou ({e}). Usando arquivo local: {os.path.basename(fallback)}")
+                caminho = fallback
+            else:
+                raise e
     if not caminho:
         return pd.DataFrame()
 
