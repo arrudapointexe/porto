@@ -372,7 +372,8 @@ def _montar_resumo_aging_df(df_sub, col_mot, col_aging="aging", cap=7):
     }
 
 
-def resumir_aging_imile(base=None, caminho_excel=ARQUIVO_IMILE):
+def resumir_aging_imile(base=None, caminho_excel=ARQUIVO_IMILE, escopo="todos"):
+    """escopo: 'todos' | 'em_rota' | 'restante'."""
     if not os.path.exists(caminho_excel):
         return None
     try:
@@ -386,6 +387,9 @@ def resumir_aging_imile(base=None, caminho_excel=ARQUIVO_IMILE):
         col_cid_c = next((c for c in df.columns if "consignee city" in c.lower()), None)
         col_cid_d = next((c for c in df.columns if "destination city" in c.lower()), None)
         col_mot = next((c for c in df.columns if "driver name" in c.lower() or c.lower() == "motorista"), None)
+        col_status = next((c for c in df.columns if "last scan type" in c.lower()), None) or next(
+            (c for c in df.columns if "waybill status" in c.lower()), None
+        )
 
         if col_cid_c and col_cid_d:
             serie_cid = df[col_cid_c].fillna(df[col_cid_d])
@@ -400,13 +404,20 @@ def resumir_aging_imile(base=None, caminho_excel=ARQUIVO_IMILE):
         df["_base_op"] = [_resolver_base_operacional_imile(b, c) for b, c in zip(serie_base, serie_cid)]
         if base:
             df = df[df["_base_op"] == str(base).strip().upper()]
+
+        if col_status and escopo in ("em_rota", "restante"):
+            st_lower = df[col_status].astype(str).str.strip().str.lower()
+            mask_rota = st_lower.isin({"out for delivery", "em rota de entrega", "delivering", "driver inventory"})
+            df = df[mask_rota] if escopo == "em_rota" else df[~mask_rota]
+
         return _montar_resumo_aging_df(df, col_mot=col_mot, col_aging="aging")
     except Exception as e:
         print(f"[TERMOMETRO] Aviso ao resumir aging iMile: {e}")
         return None
 
 
-def resumir_aging_shopee(df_shopee, base=None):
+def resumir_aging_shopee(df_shopee, base=None, escopo="todos"):
+    """escopo: 'todos' | 'em_rota' | 'restante'."""
     if df_shopee is None or df_shopee.empty:
         return None
     try:
@@ -415,10 +426,37 @@ def resumir_aging_shopee(df_shopee, base=None):
             df = df[df["Base_Envio"].astype(str).str.upper() == str(base).strip().upper()]
         elif base and "Base" in df.columns:
             df = df[df["Base"].astype(str).str.upper() == str(base).strip().upper()]
+
+        if "Status" in df.columns:
+            if escopo == "em_rota":
+                df = df[df["Status"].astype(str).str.strip() == "Em Rota"]
+            elif escopo == "restante":
+                df = df[df["Status"].astype(str).str.strip().isin(["Ocorrência", "Expedir", "Em Base"])]
         return _montar_resumo_aging_df(df, col_mot="Motorista", col_aging="aging")
     except Exception as e:
         print(f"[TERMOMETRO] Aviso ao resumir aging Shopee: {e}")
         return None
+
+
+def formatar_resumo_lideranca_whatsapp(titulo, resumo_aging=None):
+    """Formata legenda enxuta para os prints de Na Base / Pendências enviados ao privado da liderança."""
+    hora = datetime.now().strftime("%H:%M")
+    linhas = [f"🏢 *LIDERANÇA — NA BASE / PENDÊNCIAS ({titulo})* ({hora})"]
+    if not resumo_aging or not resumo_aging.get("por_dia"):
+        linhas.append("🟢 Sem pendências na base no momento.")
+        return "\n".join(linhas)
+
+    cap = int(resumo_aging.get("cap", 7))
+    partes = []
+    for d, q in resumo_aging["por_dia"].items():
+        if d == 0 or q > 0:
+            rot = f"{cap}d+" if d >= cap else f"{d}d"
+            partes.append(f"*{rot}:* {q}")
+    linhas.append(
+        f"📦 Total parado: *{resumo_aging['total']}* | 🔥 Críticos (4d+): *{resumo_aging['criticos_4p']}*"
+    )
+    linhas.append("⏱️ " + " | ".join(partes))
+    return "\n".join(linhas)
 
 
 def formatar_termometro_whatsapp(analise, titulo, resumo_aging=None):

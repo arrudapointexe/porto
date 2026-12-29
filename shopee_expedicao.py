@@ -507,10 +507,11 @@ def _classe_celula_aging_shopee(ag, val):
     return "ag-5p"
 
 
-def _montar_html_em_rota_shopee(df_rota, titulo, subtitulo_base="", cap_dias=7):
+def _montar_html_em_rota_shopee(df_rota, titulo, subtitulo_base="", cap_dias=7, tema="rota"):
     """
     Monta tabela HTML de Aging da Latência Shopee (colunas 0d, 1d, 2d, ..., 7d+ sem movimentar),
     agrupada por Status -> Cidade -> Motorista, ordenando e destacando os mais atrasados.
+    tema='rota' (laranja Shopee, grupos de suporte) | tema='base' (vinho/âmbar escuro, liderança).
     """
     df_ativos = df_rota[df_rota["Status"].isin(ORDEM_STATUS_SHOPEE)].copy()
     if df_ativos.empty:
@@ -543,6 +544,12 @@ def _montar_html_em_rota_shopee(df_rota, titulo, subtitulo_base="", cap_dias=7):
     qtd_4p = int((df_ativos["aging_num"] >= 4).sum())
 
     largura_min = max(680, 420 + len(agings) * 56)
+    if tema == "base":
+        grad_hdr = "linear-gradient(90deg, #7c2d12, #b45309)"
+        prefixo_hdr = "🏢 SHOPEE NA BASE / PENDÊNCIAS"
+    else:
+        grad_hdr = "linear-gradient(90deg, #ee4d2d, #ff6b35)"
+        prefixo_hdr = "🟧 SHOPEE EM ROTA"
 
     html = f"""<!DOCTYPE html>
 <html>
@@ -551,7 +558,7 @@ def _montar_html_em_rota_shopee(df_rota, titulo, subtitulo_base="", cap_dias=7):
     <style>
         body {{ margin: 0; padding: 12px; background: #0f172a; font-family: 'Segoe UI', Calibri, Arial, sans-serif; }}
         #card {{ display: inline-block; min-width: {largura_min}px; background: #ffffff; border-radius: 10px; overflow: hidden; box-shadow: 0 4px 18px rgba(0,0,0,0.28); }}
-        .hdr {{ background: linear-gradient(90deg, #ee4d2d, #ff6b35); color: #fff; padding: 12px 16px; display: flex; justify-content: space-between; align-items: center; gap: 24px; }}
+        .hdr {{ background: {grad_hdr}; color: #fff; padding: 12px 16px; display: flex; justify-content: space-between; align-items: center; gap: 24px; }}
         .hdr-title {{ font-size: 16.5px; font-weight: 800; }}
         .hdr-sub {{ font-size: 12px; opacity: 0.94; white-space: nowrap; }}
         .strip {{ background: #fff7ed; color: #7c2d12; padding: 8px 16px; font-size: 12.5px; font-weight: 600; border-bottom: 1px solid #fed7aa; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }}
@@ -590,7 +597,7 @@ def _montar_html_em_rota_shopee(df_rota, titulo, subtitulo_base="", cap_dias=7):
 <body>
     <div id="card">
         <div class="hdr">
-            <div class="hdr-title">🟧 SHOPEE AGING LATÊNCIA — {titulo}</div>
+            <div class="hdr-title">{prefixo_hdr} — {titulo}</div>
             <div class="hdr-sub">{subtitulo_base + ' • ' if subtitulo_base else ''}{hora_str}</div>
         </div>
         <div class="strip">
@@ -693,42 +700,82 @@ def _montar_html_em_rota_shopee(df_rota, titulo, subtitulo_base="", cap_dias=7):
     return html
 
 
-def gerar_prints_em_rota_shopee(df_shopee=None):
-    """Gera prints PNG de Aging da Latência Shopee (0d..7d+ sem movimentar) separados por base/região."""
+def gerar_prints_shopee_separados(df_shopee=None):
+    """
+    Gera prints PNG da Shopee separados em:
+      - 'em_rota'  : APENAS 'Em Rota' (por região/base -> grupos de suporte)
+      - 'restante' : Ocorrência + Expedir + Em Base (por base JML / SNB -> privado da liderança)
+    """
     df = df_shopee if df_shopee is not None else carregar_shopee_consolidado()
     if df.empty:
-        return [], "Sem dados consolidados da Shopee."
+        return {"em_rota": [], "restante": []}, "Sem dados consolidados da Shopee."
 
-    imagens = []
+    resultado = {"em_rota": [], "restante": []}
+    df_rota_all = df[df["Status"] == "Em Rota"].copy()
+    df_rest_all = df[df["Status"].isin(["Ocorrência", "Expedir", "Em Base"])].copy()
+
+    titulo_map = {
+        "Joao_Monlevade": "JML LOCAL (JOÃO MONLEVADE)",
+        "Interior": "JML INTERIOR (INCL. SÃO GONÇALO)",
+        "Barao_SB_Catas": "SNB (SANTA BÁRBARA / BARÃO / CATAS ALTAS)",
+    }
+
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         page = browser.new_page(viewport={"width": 1280, "height": 2400})
         try:
+            # 1. EM ROTA (por região/base)
             for nome_rota, cidades in ROTAS_SHOPEE.items():
                 cidades_norm = {_normalizar_chave(c) for c in cidades}
-                df_reg = df[df["Cidade"].apply(_normalizar_chave).isin(cidades_norm)]
-                df_reg_ativos = df_reg[df_reg["Status"].isin(ORDEM_STATUS_SHOPEE)]
-                if df_reg_ativos.empty:
+                df_reg = df_rota_all[df_rota_all["Cidade"].apply(_normalizar_chave).isin(cidades_norm)]
+                if df_reg.empty:
                     continue
                 base_rota = BASE_POR_ROTA_SHOPEE.get(nome_rota, "JML")
-                titulo_map = {
-                    "Joao_Monlevade": "JML LOCAL (JOÃO MONLEVADE)",
-                    "Interior": "JML INTERIOR (INCL. SÃO GONÇALO)",
-                    "Barao_SB_Catas": "SNB (SANTA BÁRBARA / BARÃO / CATAS ALTAS)",
-                }
                 titulo = titulo_map.get(nome_rota, nome_rota.replace("_", " ").upper())
-                html = _montar_html_em_rota_shopee(df_reg_ativos, titulo, subtitulo_base=f"Base {base_rota}")
+                html = _montar_html_em_rota_shopee(df_reg, titulo, subtitulo_base=f"Base {base_rota}", tema="rota")
                 if not html:
                     continue
                 caminho_png = os.path.join(DIRETORIO_BASE, f"em_rota_shopee_{nome_rota}.png")
                 page.set_content(html)
                 page.locator("#card").wait_for(state="visible", timeout=10000)
                 page.locator("#card").screenshot(path=caminho_png)
-                imagens.append((nome_rota, caminho_png))
+                resultado["em_rota"].append({"base": base_rota, "rota": nome_rota, "titulo": titulo, "path": caminho_png})
+
+            # 2. RESTANTE (Na Base / Expedir / Ocorrência -> Liderança, separado por base JML e SNB)
+            for base_sp, titulo_base in (
+                ("JML", "JML (+ SÃO GONÇALO)"),
+                ("SNB", "SNB (SANTA BÁRBARA / BARÃO / CATAS ALTAS)"),
+            ):
+                if "Base_Envio" in df_rest_all.columns:
+                    df_b = df_rest_all[df_rest_all["Base_Envio"].astype(str).str.upper() == base_sp]
+                else:
+                    snb_norm = {_normalizar_chave(c) for c in ROTAS_SHOPEE["Barao_SB_Catas"]}
+                    if base_sp == "SNB":
+                        df_b = df_rest_all[df_rest_all["Cidade"].apply(_normalizar_chave).isin(snb_norm)]
+                    else:
+                        df_b = df_rest_all[~df_rest_all["Cidade"].apply(_normalizar_chave).isin(snb_norm)]
+                if df_b.empty:
+                    continue
+                html = _montar_html_em_rota_shopee(
+                    df_b, titulo_base, subtitulo_base=f"Liderança • Base {base_sp}", tema="base"
+                )
+                if not html:
+                    continue
+                caminho_png = os.path.join(DIRETORIO_BASE, f"base_shopee_{base_sp}.png")
+                page.set_content(html)
+                page.locator("#card").wait_for(state="visible", timeout=10000)
+                page.locator("#card").screenshot(path=caminho_png)
+                resultado["restante"].append({"base": base_sp, "rota": f"Base_{base_sp}", "titulo": titulo_base, "path": caminho_png})
         finally:
             browser.close()
 
-    return imagens, "OK"
+    return resultado, "OK"
+
+
+def gerar_prints_em_rota_shopee(df_shopee=None):
+    """Compatibilidade: retorna lista [(nome_rota, caminho_png)] apenas do bloco EM ROTA."""
+    sep, msg = gerar_prints_shopee_separados(df_shopee=df_shopee)
+    return [(it["rota"], it["path"]) for it in sep["em_rota"]], msg
 
 
 if __name__ == "__main__":

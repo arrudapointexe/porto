@@ -244,6 +244,16 @@ class TestTorreOperacao(unittest.TestCase):
         # Motorista atrasado aparece antes do motorista 0d na mesma cidade
         self.assertLess(html_sp.index("MOTORISTA_ATRASADO"), html_sp.index("MOTORISTA_ATIVO"))
 
+        # Valida separação Em Rota vs Restante (Liderança) no resumo aging
+        res_rota = termometro_operacao.resumir_aging_shopee(df_out, base="JML", escopo="em_rota")
+        res_rest = termometro_operacao.resumir_aging_shopee(df_out, base="SNB", escopo="restante")
+        self.assertEqual(res_rota["total"], 2)
+        self.assertEqual(res_rest["total"], 1)
+        self.assertEqual(res_rest["criticos_4p"], 1)
+        txt_lider = termometro_operacao.formatar_resumo_lideranca_whatsapp("Shopee SNB", res_rest)
+        self.assertIn("LIDERANÇA", txt_lider)
+        self.assertIn("5d:", txt_lider)
+
 
 if __name__ == "__main__":
     unittest.main()

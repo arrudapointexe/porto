@@ -1,10 +1,11 @@
 import os
 from dotenv import load_dotenv
 load_dotenv()
-# Destinos WhatsApp para envio horário de Aging (iMile), Em Rota/Aging (Shopee) e Termômetro.
-# Começa apontando para o seu PVD para validação. Quando quiser virar pros grupos de suporte,
-# troque pelo ID '@g.us' correspondente (ex: '120363142128658382@g.us', '120363400595483358@g.us', '120363431581631440@g.us').
+# Destinos WhatsApp para envio horário:
+# - EM ROTA vai direto nos grupos de suporte abaixo (troque pelo '@g.us' de cada base quando quiser virar pro grupo).
+# - RESTANTE (Na Base / Pendências) vai SEMPRE para CHAT_ID_LIDERANCA_PVD (seu privado, para encaminhar à liderança).
 CHAT_ID_ALVO = "7078348831"
+CHAT_ID_LIDERANCA_PVD = "553171463005@c.us"
 CHAT_ID_GP_JML = "553171463005@c.us"
 CHAT_ID_GP_ITR = "553171463005@c.us"
 CHAT_ID_GP_SNB = "553171463005@c.us"

@@ -164,10 +164,11 @@ def _chave_ordenacao_atraso(row_counts, agings_desc):
     )
 
 
-def gerar_tabela_html(df, titulo="AGING LATÊNCIA IMILE", subtitulo_base="", cap_dias=7):
+def gerar_tabela_html(df, titulo="AGING LATÊNCIA IMILE", subtitulo_base="", cap_dias=7, tema="rota"):
     """
     Gera tabela HTML visual de Aging da Latência (dias sem movimentar nas colunas: 0d, 1d, 2d, ..., 7d+),
     destacando os motoristas e pacotes mais atrasados no topo e com mapa de calor.
+    tema='rota' (azul, grupos de suporte) | tema='base' (índigo, liderança).
     """
     if df is None or df.empty:
         return ""
@@ -199,6 +200,18 @@ def gerar_tabela_html(df, titulo="AGING LATÊNCIA IMILE", subtitulo_base="", cap
     hora_str = datetime.now().strftime("%d/%m %H:%M")
 
     largura_min = max(660, 420 + len(agings) * 56)
+    if tema == "base":
+        grad_hdr = "linear-gradient(90deg, #312e81, #4f46e5)"
+        icone_hdr = "🏢"
+        st_bg = "#e0e7ff"
+        st_fg = "#312e81"
+        st_bd = "#a5b4fc"
+    else:
+        grad_hdr = "linear-gradient(90deg, #002060, #1d4ed8)"
+        icone_hdr = "🚚"
+        st_bg = "#dbeafe"
+        st_fg = "#1e3a8a"
+        st_bd = "#93c5fd"
 
     html = f"""<!DOCTYPE html>
 <html>
@@ -207,7 +220,7 @@ def gerar_tabela_html(df, titulo="AGING LATÊNCIA IMILE", subtitulo_base="", cap
 <style>
     body {{ margin: 0; padding: 12px; background: #0f172a; font-family: 'Segoe UI', Calibri, Arial, sans-serif; }}
     #card {{ display: inline-block; min-width: {largura_min}px; background: #ffffff; border-radius: 10px; overflow: hidden; box-shadow: 0 4px 18px rgba(0,0,0,0.28); }}
-    .hdr {{ background: linear-gradient(90deg, #002060, #1d4ed8); color: #ffffff; padding: 12px 16px; display: flex; justify-content: space-between; align-items: center; gap: 24px; }}
+    .hdr {{ background: {grad_hdr}; color: #ffffff; padding: 12px 16px; display: flex; justify-content: space-between; align-items: center; gap: 24px; }}
     .hdr-left {{ display: flex; align-items: center; gap: 10px; }}
     .hdr-title {{ font-size: 16.5px; font-weight: 800; letter-spacing: 0.2px; }}
     .hdr-sub {{ font-size: 12px; opacity: 0.92; text-align: right; white-space: nowrap; }}
@@ -226,7 +239,7 @@ def gerar_tabela_html(df, titulo="AGING LATÊNCIA IMILE", subtitulo_base="", cap
     th.th-crit {{ background: #991b1b; }}
     td {{ padding: 5px 6px; border-bottom: 1px solid #e2e8f0; text-align: center; color: #0f172a; }}
     td.left {{ text-align: left; white-space: nowrap; }}
-    tr.st-row td {{ background: #dbeafe; color: #1e3a8a; font-weight: 800; border-top: 2px solid #93c5fd; }}
+    tr.st-row td {{ background: {st_bg}; color: {st_fg}; font-weight: 800; border-top: 2px solid {st_bd}; }}
     tr.st-row td.left {{ padding-left: 10px; }}
     tr.cid-row td {{ background: #f1f5f9; color: #0f172a; font-weight: 700; }}
     tr.cid-row td.left {{ padding-left: 22px; }}
@@ -249,7 +262,7 @@ def gerar_tabela_html(df, titulo="AGING LATÊNCIA IMILE", subtitulo_base="", cap
 <div id="card">
     <div class="hdr">
         <div class="hdr-left">
-            <div class="hdr-title">📊 {titulo}</div>
+            <div class="hdr-title">{icone_hdr} {titulo}</div>
         </div>
         <div class="hdr-sub">{subtitulo_base + ' • ' if subtitulo_base else ''}{hora_str}</div>
     </div>
@@ -412,18 +425,18 @@ def preparar_dataframe_imile_por_base(caminho_excel=None):
     return df, "OK"
 
 
-def gerar_imagens_vencimentos(caminho_excel=None):
+def gerar_imagens_vencimentos_separadas(caminho_excel=None):
     """
-    Gera prints PNG separados estritamente por base (JML, ITR, SNB) com colunas de aging (0d, 1d, 2d, ..., 7d+):
-      - JML: Local (João Monlevade) + Interior (incluindo São Gonçalo do Rio Abaixo da base ITR)
-      - ITR: Local (Itabira) + Interior (excluindo São Gonçalo)
-      - SNB: Santa Bárbara, Catas Altas e Barão de Cocais
+    Gera prints PNG separados em dois blocos distintos e por base (JML, ITR, SNB),
+    sempre enviando São Gonçalo do Rio Abaixo (base ITR) no bloco de JML:
+      - 'em_rota'  : APENAS pacotes 'EM ROTA' -> vão direto nos grupos de suporte
+      - 'restante' : Todos os demais status (Na Base / Pendências) -> vão no privado para a liderança
     """
     df, msg = preparar_dataframe_imile_por_base(caminho_excel=caminho_excel)
     if df is None:
         return None, msg
     if df.empty:
-        return [], "Nenhum pacote ativo encontrado."
+        return {"em_rota": [], "restante": []}, "Nenhum pacote ativo encontrado."
 
     jml_loc = {normalizar_cidade(c) for c in JML_LOC_CITIES}
     jml_int = {normalizar_cidade(c) for c in JML_INT_CITIES}
@@ -431,62 +444,114 @@ def gerar_imagens_vencimentos(caminho_excel=None):
     itr_int = {normalizar_cidade(c) for c in ITR_INT_CITIES}
     snb_all = {normalizar_cidade(c) for c in SNB_LOC_CITIES + SNB_INT_CITIES}
 
-    recortes = [
+    df_rota = df[df["Waybill Status"] == "EM ROTA"].copy()
+    df_rest = df[df["Waybill Status"] != "EM ROTA"].copy()
+
+    recortes_em_rota = [
         (
-            "aging_Cidade_D0_JML.png",
-            "AGING LATÊNCIA — JML LOCAL (D0)",
+            "JML",
+            "aging_em_rota_JML_D0.png",
+            "EM ROTA — JML LOCAL (JOÃO MONLEVADE)",
             "Base JML",
-            df[(df["Base_Envio"] == "JML") & (df["City"].isin(jml_loc))],
+            df_rota[(df_rota["Base_Envio"] == "JML") & (df_rota["City"].isin(jml_loc))],
         ),
         (
-            "aging_Cidades_D1_JML.png",
-            "AGING LATÊNCIA — JML INTERIOR (INCL. SÃO GONÇALO)",
+            "JML",
+            "aging_em_rota_JML_D1.png",
+            "EM ROTA — JML INTERIOR (INCL. SÃO GONÇALO)",
             "Base JML (+ São Gonçalo ITR)",
-            df[(df["Base_Envio"] == "JML") & (df["City"].isin(jml_int))],
+            df_rota[(df_rota["Base_Envio"] == "JML") & (df_rota["City"].isin(jml_int))],
         ),
         (
-            "aging_Cidade_D0_ITR.png",
-            "AGING LATÊNCIA — ITR LOCAL (ITABIRA)",
+            "ITR",
+            "aging_em_rota_ITR_D0.png",
+            "EM ROTA — ITR LOCAL (ITABIRA)",
             "Base ITR",
-            df[(df["Base_Envio"] == "ITR") & (df["City"].isin(itr_loc))],
+            df_rota[(df_rota["Base_Envio"] == "ITR") & (df_rota["City"].isin(itr_loc))],
         ),
         (
-            "aging_Cidades_D1_ITR.png",
-            "AGING LATÊNCIA — ITR INTERIOR",
+            "ITR",
+            "aging_em_rota_ITR_D1.png",
+            "EM ROTA — ITR INTERIOR",
             "Base ITR",
-            df[(df["Base_Envio"] == "ITR") & (df["City"].isin(itr_int))],
+            df_rota[(df_rota["Base_Envio"] == "ITR") & (df_rota["City"].isin(itr_int))],
         ),
         (
-            "aging_Santa_Barbara_Catas_Altas_e_Barao_de_Cocais.png",
-            "AGING LATÊNCIA — SNB (SANTA BÁRBARA / BARÃO / CATAS ALTAS)",
+            "SNB",
+            "aging_em_rota_SNB.png",
+            "EM ROTA — SNB (SANTA BÁRBARA / BARÃO / CATAS ALTAS)",
             "Base SNB",
-            df[(df["Base_Envio"] == "SNB") & (df["City"].isin(snb_all))],
+            df_rota[(df_rota["Base_Envio"] == "SNB") & (df_rota["City"].isin(snb_all))],
         ),
     ]
 
-    imagens_geradas = []
+    # Restante (Na Base / Pendências -> Liderança): 1 print consolidado por base com todas as cidades da base
+    recortes_restante = [
+        (
+            "JML",
+            "aging_base_JML.png",
+            "NA BASE / PENDÊNCIAS — JML (+ SÃO GONÇALO)",
+            "Liderança • Base JML",
+            df_rest[df_rest["Base_Envio"] == "JML"],
+        ),
+        (
+            "ITR",
+            "aging_base_ITR.png",
+            "NA BASE / PENDÊNCIAS — ITR",
+            "Liderança • Base ITR",
+            df_rest[df_rest["Base_Envio"] == "ITR"],
+        ),
+        (
+            "SNB",
+            "aging_base_SNB.png",
+            "NA BASE / PENDÊNCIAS — SNB",
+            "Liderança • Base SNB",
+            df_rest[df_rest["Base_Envio"] == "SNB"],
+        ),
+    ]
+
+    resultado = {"em_rota": [], "restante": []}
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         page = browser.new_page(viewport={"width": 1280, "height": 2400})
         try:
-            for nome_arquivo, titulo, subtitulo, df_grupo in recortes:
+            for base, nome_arquivo, titulo, subtitulo, df_grupo in recortes_em_rota:
                 if df_grupo.empty:
                     continue
-
-                html = gerar_tabela_html(df_grupo, titulo=titulo, subtitulo_base=subtitulo)
+                html = gerar_tabela_html(df_grupo, titulo=titulo, subtitulo_base=subtitulo, tema="rota")
                 if not html:
                     continue
-
                 caminho_saida = os.path.join(DIRETORIO_BASE, nome_arquivo)
                 page.set_content(html)
                 page.locator("#card").wait_for(state="visible", timeout=10000)
                 page.locator("#card").screenshot(path=caminho_saida)
-                imagens_geradas.append(caminho_saida)
+                resultado["em_rota"].append({"base": base, "titulo": titulo, "path": caminho_saida})
+
+            for base, nome_arquivo, titulo, subtitulo, df_grupo in recortes_restante:
+                if df_grupo.empty:
+                    continue
+                html = gerar_tabela_html(df_grupo, titulo=titulo, subtitulo_base=subtitulo, tema="base")
+                if not html:
+                    continue
+                caminho_saida = os.path.join(DIRETORIO_BASE, nome_arquivo)
+                page.set_content(html)
+                page.locator("#card").wait_for(state="visible", timeout=10000)
+                page.locator("#card").screenshot(path=caminho_saida)
+                resultado["restante"].append({"base": base, "titulo": titulo, "path": caminho_saida})
         finally:
             browser.close()
 
-    return imagens_geradas, "Sucesso"
+    return resultado, "Sucesso"
+
+
+def gerar_imagens_vencimentos(caminho_excel=None):
+    """Compatibilidade com /vencimento no Telegram: retorna lista única com Em Rota + Na Base."""
+    separadas, msg = gerar_imagens_vencimentos_separadas(caminho_excel=caminho_excel)
+    if separadas is None:
+        return None, msg
+    lista = [item["path"] for item in separadas["em_rota"]] + [item["path"] for item in separadas["restante"]]
+    return lista, msg
 
 
 if __name__ == "__main__":
