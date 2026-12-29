@@ -256,6 +256,47 @@ class TestTorreOperacao(unittest.TestCase):
         self.assertIn("LIDERANÇA", txt_lider)
         self.assertIn("5d:", txt_lider)
 
+    def test_shopee_sem_cep_usa_pickup_time_e_mapa_motorista(self):
+        # Simula export Shopee novo (55 colunas, sem Zipcode Name/Postal Code, Delivering Time vazio, Pick Up Time preenchido)
+        df_bruto = pd.DataFrame([
+            {
+                "SLS Tracking Number": "BR260000009001A",
+                "Current Station": "XPT_MG_João Monlevade",
+                "Destination Station": "XPT_MG_João Monlevade",
+                "Driver Name": "KELVE ALEXANDRE FERREIRA DE CARVALHO",
+                "Status": "Delivering",
+                "Current Station Received Time": "28-12-2026 08:00",
+                "Pick Up Time": "29-12-2026 10:30",
+                "Delivering Time": "",
+            },
+            {
+                "SLS Tracking Number": "BR260000009002B",
+                "Current Station": "XPT_MG_João Monlevade",
+                "Destination Station": "XPT_MG_João Monlevade",
+                "Driver Name": "MOTORISTA EXCLUSIVO SHOPEE",
+                "Status": "Delivering",
+                "Current Station Received Time": "25-12-2026 08:00",
+                "Pick Up Time": "26-12-2026 09:00",
+                "Delivering Time": "",
+            },
+        ])
+        mapa_mot = {"KELVE ALEXANDRE": "Santa Bárbara"}
+        df_out = shopee_expedicao.processar_dataframe_shopee(
+            df_bruto,
+            mapa_ceps={},
+            mapa_motoristas=mapa_mot,
+            data_referencia=datetime(2026, 12, 29, 13, 0),
+        )
+        r1 = df_out[df_out["Tracking Number"] == "BR260000009001A"].iloc[0]
+        r2 = df_out[df_out["Tracking Number"] == "BR260000009002B"].iloc[0]
+        self.assertEqual(r1["Cidade"], "Santa Bárbara")
+        self.assertEqual(r1["Base_Envio"], "SNB")
+        self.assertEqual(r1["aging"], 0)  # Pick Up Time foi hoje (29/12)!
+        self.assertEqual(r1["aging_chegada"], 1)
+        self.assertEqual(r2["Cidade"], "Sem Cidade (XPT-JML)")
+        self.assertEqual(r2["Base_Envio"], "JML")
+        self.assertEqual(r2["aging"], 3)  # Pick Up Time foi dia 26/12 -> 3d sem movimentar
+
 
 if __name__ == "__main__":
     unittest.main()

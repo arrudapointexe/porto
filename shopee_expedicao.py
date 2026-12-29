@@ -1,8 +1,10 @@
 import glob
+import json
 import os
 import re
 import sys
 import time
+import unicodedata
 import zipfile
 from datetime import datetime
 
@@ -23,6 +25,8 @@ DOWNLOAD_DIR = os.path.join(DIRETORIO_BASE, "downloads_shopee")
 USER_DATA_DIR = r"C:\PerfilBotShopee"
 ARQUIVO_SAIDA_SHOPEE = os.path.join(DIRETORIO_BASE, "shopee_consolidado.xlsx")
 ARQUIVO_CEPS = os.path.join(DIRETORIO_BASE, "base_ceps.xlsx")
+ARQUIVO_IMILE_REF = os.path.join(DIRETORIO_BASE, "latencia_consolidada.xlsx")
+ARQUIVO_OVERRIDE_MOTORISTAS = os.path.join(DIRETORIO_BASE, "motoristas_shopee_cidades.json")
 SHOPEE_WORKER_URL = os.getenv("SHOPEE_WORKER_URL", "http://127.0.0.1:3002")
 
 MAPEAMENTO_STATUS_SHOPEE = {
@@ -61,10 +65,98 @@ ROTAS_SHOPEE = {
 BASE_POR_ROTA_SHOPEE = {
     "Joao_Monlevade": "JML",
     "Interior": "JML",
+    "JML_Outros_Motoristas": "JML",
     "Barao_SB_Catas": "SNB",
 }
 
 ORDEM_STATUS_SHOPEE = ["Em Rota", "Ocorrência", "Expedir", "Em Base"]
+
+
+def _normalizar_nome_motorista(nome):
+    s = unicodedata.normalize("NFKD", str(nome or ""))
+    s = "".join(c for c in s if not unicodedata.combining(c)).upper()
+    s = re.sub(r"\([^)]*\)", " ", s)
+    s = re.sub(r"[^A-Z0-9\s]", " ", s)
+    return " ".join(s.split())
+
+
+def carregar_mapa_motoristas_cidade(caminho_imile=ARQUIVO_IMILE_REF, caminho_override=ARQUIVO_OVERRIDE_MOTORISTAS):
+    """
+    Constrói mapa normalizado (Motorista -> Cidade) usando:
+      1) latencia_consolidada.xlsx (motoristas em comum com a iMile)
+      2) motoristas_shopee_cidades.json (overrides opcionais para motoristas exclusivos Shopee)
+    Permite classificar a cidade e a base (JML vs SNB) mesmo quando o export Shopee não traz coluna de CEP.
+    """
+    mapa = {}
+    if caminho_imile and os.path.exists(caminho_imile):
+        try:
+            dfi = pd.read_excel(caminho_imile, dtype=str)
+            dfi.columns = dfi.columns.astype(str).str.strip()
+            if "Type" in dfi.columns:
+                dfi = dfi[dfi["Type"].astype(str).str.upper() != "CLOSED"]
+            col_m = next((c for c in dfi.columns if "driver name" in c.lower()), None)
+            col_c1 = next((c for c in dfi.columns if "consignee city" in c.lower()), None)
+            col_c2 = next((c for c in dfi.columns if "destination city" in c.lower()), None)
+            if col_m and (col_c1 or col_c2):
+                serie_c = dfi[col_c1].fillna(dfi[col_c2]) if (col_c1 and col_c2) else dfi[col_c1 or col_c2]
+                dfi["_cid"] = serie_c.fillna("").astype(str).str.strip()
+                dfi = dfi[dfi["_cid"] != ""]
+                for mot, grp in dfi.dropna(subset=[col_m]).groupby(col_m):
+                    cid_moda = grp["_cid"].mode()
+                    if cid_moda.empty:
+                        continue
+                    cid = str(cid_moda.iloc[0]).strip()
+                    n = _normalizar_nome_motorista(mot)
+                    toks = n.split()
+                    if not toks:
+                        continue
+                    chaves = {n}
+                    if len(toks) >= 3:
+                        chaves.add(" ".join(toks[:3]))
+                    if len(toks) >= 2:
+                        chaves.add(" ".join(toks[:2]))
+                        chaves.add(f"{toks[0]} {toks[-1]}")
+                    for k in chaves:
+                        if len(k) >= 6 and k not in mapa:
+                            mapa[k] = cid
+        except Exception as e:
+            print(f"[SHOPEE EXP] Aviso ao ler mapa de motoristas da iMile: {e}")
+
+    if caminho_override and os.path.exists(caminho_override):
+        try:
+            with open(caminho_override, "r", encoding="utf-8") as f:
+                ov = json.load(f)
+            if isinstance(ov, dict):
+                for mot, cid in ov.items():
+                    n = _normalizar_nome_motorista(mot)
+                    toks = n.split()
+                    if n and cid:
+                        mapa[n] = str(cid).strip()
+                        if len(toks) >= 2:
+                            mapa[" ".join(toks[:2])] = str(cid).strip()
+        except Exception as e:
+            print(f"[SHOPEE EXP] Aviso ao ler motoristas_shopee_cidades.json: {e}")
+
+    return mapa
+
+
+def _resolver_cidade_por_motorista(nome_mot, mapa_motoristas):
+    if not nome_mot or not mapa_motoristas:
+        return ""
+    n = _normalizar_nome_motorista(nome_mot)
+    if not n:
+        return ""
+    toks = n.split()
+    candidatos = [n]
+    if len(toks) >= 3:
+        candidatos.append(" ".join(toks[:3]))
+    if len(toks) >= 2:
+        candidatos.append(" ".join(toks[:2]))
+        candidatos.append(f"{toks[0]} {toks[-1]}")
+    for k in candidatos:
+        if k in mapa_motoristas:
+            return mapa_motoristas[k]
+    return ""
 
 
 def _normalizar_chave(texto):
@@ -140,10 +232,12 @@ def _parsear_datas_shopee(serie):
     return dt
 
 
-def processar_dataframe_shopee(df_bruto, mapa_ceps=None, data_referencia=None):
+def processar_dataframe_shopee(df_bruto, mapa_ceps=None, data_referencia=None, mapa_motoristas=None):
     """
     Normaliza o Forward Order da Shopee SPX, filtra pedidos da nossa estação,
-    mapeia Cidade por CEP e calcula o Aging em dias a partir de Current Station Received Time.
+    mapeia Cidade (por CEP quando disponível, ou por Motorista via base iMile/override quando o export
+    da Shopee omitir colunas de CEP) e calcula o Aging em dias sem movimentar (última movimentação real
+    entre Current Station Received Time, Received Time, Pick Up Time, Delivering Time e OnHold Time).
     """
     if df_bruto is None or df_bruto.empty:
         return pd.DataFrame()
@@ -155,6 +249,11 @@ def processar_dataframe_shopee(df_bruto, mapa_ceps=None, data_referencia=None):
     col_station = _encontrar_coluna(df, ["Current Station", "Estação Atual", "Estacao Atual"], ["current station"])
     col_dest_station = _encontrar_coluna(df, ["Destination Station", "Estação de Destino"], ["destination station"])
     col_cep = _encontrar_coluna(df, ["Zipcode Name", "Postal Code", "CEP"], ["zipcode", "postal", "cep"])
+    col_cep_fb = (
+        _encontrar_coluna(df.drop(columns=[col_cep]), ["Postal Code", "Zipcode Name", "CEP"], ["postal", "zipcode", "cep"])
+        if col_cep
+        else None
+    )
     col_driver = _encontrar_coluna(df, ["Driver Name", "Motorista", "Entregador"], ["driver name", "motorista"])
     col_driver_phone = _encontrar_coluna(df, ["Driver Phone", "Telefone do Motorista"], ["driver phone"])
     col_status = _encontrar_coluna(df, ["Status", "Order Status"], ["status"])
@@ -172,6 +271,7 @@ def processar_dataframe_shopee(df_bruto, mapa_ceps=None, data_referencia=None):
         if col_rec_time
         else None
     )
+    col_pickup_time = _encontrar_coluna(df, ["Pick Up Time", "Pickup Time"], ["pick up time", "pickup time"])
     col_deliv_time = _encontrar_coluna(df, ["Delivering Time", "Horário de Entrega"], ["delivering time"])
     col_onhold_time = _encontrar_coluna(df, ["OnHold Time", "On Hold Time"], ["onhold time", "on hold time"])
     col_attempts = _encontrar_coluna(df, ["Delivery Attempts"], ["delivery attempts", "tentativas"])
@@ -189,17 +289,41 @@ def processar_dataframe_shopee(df_bruto, mapa_ceps=None, data_referencia=None):
         if mask_st.any():
             df = df[mask_st].copy()
 
-    mapa = mapa_ceps if mapa_ceps is not None else carregar_mapa_ceps()
+    # Motorista normalizado (precisamos antes para fallback de cidade quando não há CEP)
+    if col_driver:
+        df["Motorista"] = df[col_driver].fillna("").astype(str).str.strip()
+        df.loc[df["Motorista"].str.lower().isin(["", "nan", "none", "-"]), "Motorista"] = "(Sem Motorista)"
+    else:
+        df["Motorista"] = "(Sem Motorista)"
 
-    # Mapeia CEP -> Cidade
+    # Mapeia CEP -> Cidade (só carrega base_ceps.xlsx se houver coluna de CEP preenchida!)
+    tem_cep_valido = False
     if col_cep:
-        df["CEP"] = df[col_cep].astype(str).str.replace(r"\D", "", regex=True)
-        df["Cidade"] = df["CEP"].map(mapa).fillna("")
+        serie_cep = df[col_cep].fillna("").astype(str).str.replace(r"\D", "", regex=True)
+        if col_cep_fb:
+            serie_cep_fb = df[col_cep_fb].fillna("").astype(str).str.replace(r"\D", "", regex=True)
+            serie_cep = serie_cep.where(serie_cep.str.len() >= 5, serie_cep_fb)
+        df["CEP"] = serie_cep
+        tem_cep_valido = bool((df["CEP"].str.len() >= 5).any())
     else:
         df["CEP"] = ""
+
+    if tem_cep_valido:
+        mapa = mapa_ceps if mapa_ceps is not None else carregar_mapa_ceps()
+        df["Cidade"] = df["CEP"].map(mapa).fillna("")
+    else:
         df["Cidade"] = ""
 
-    # Exclui coletas/reversas destinadas a outros estados/hubs (mantém entrega local da nossa estação ou CEP mapeado)
+    # Fallback inteligente: quando a Shopee omite CEP (export 55 colunas), deduz Cidade pelo Motorista!
+    mask_sem_cid = df["Cidade"].astype(str).str.strip() == ""
+    if mask_sem_cid.any():
+        mapa_mot = mapa_motoristas if mapa_motoristas is not None else carregar_mapa_motoristas_cidade()
+        if mapa_mot:
+            df.loc[mask_sem_cid, "Cidade"] = df.loc[mask_sem_cid, "Motorista"].apply(
+                lambda m: _resolver_cidade_por_motorista(m, mapa_mot)
+            )
+
+    # Exclui coletas/reversas destinadas a outros estados/hubs (mantém entrega local da nossa estação)
     if col_dest_station:
         dest_str = df[col_dest_station].astype(str)
         mask_local = (
@@ -212,23 +336,28 @@ def processar_dataframe_shopee(df_bruto, mapa_ceps=None, data_referencia=None):
     if df.empty:
         return pd.DataFrame()
 
-    df["Cidade"] = df["Cidade"].replace("", "OUTROS_CEPS")
+    # Rótulo claro quando não há CEP na planilha nem motorista mapeado
+    sem_cid_mask = df["Cidade"].astype(str).str.strip() == ""
+    if sem_cid_mask.any():
+        df.loc[sem_cid_mask & (df["Motorista"] != "(Sem Motorista)"), "Cidade"] = "Sem Cidade (XPT-JML)"
+        df.loc[sem_cid_mask & (df["Motorista"] == "(Sem Motorista)"), "Cidade"] = "Sem CEP na Planilha"
 
     # Mapeia Base_Envio (SNB para Barão/SB/Catas Altas; JML para Monlevade + Interior incluindo São Gonçalo)
     snb_norm = {_normalizar_chave(c) for c in ROTAS_SHOPEE["Barao_SB_Catas"]}
     df["Base_Envio"] = df["Cidade"].apply(lambda c: "SNB" if _normalizar_chave(c) in snb_norm else "JML")
 
     # Calcula Aging (dias sem movimentar) usando a ÚLTIMA movimentação real entre:
-    # Delivering Time, OnHold Time, Current Station Received Time e Received Time.
+    # Current Station Received Time, Received Time, Pick Up Time (saída do motorista!), Delivering Time e OnHold Time.
     hoje_ref = pd.Timestamp(data_referencia or datetime.now()).normalize()
     dt_rec = _parsear_datas_shopee(df[col_rec_time]) if col_rec_time else pd.Series(pd.NaT, index=df.index)
     dt_rec_fb = _parsear_datas_shopee(df[col_rec_fallback]) if col_rec_fallback else pd.Series(pd.NaT, index=df.index)
     dt_rec_efetiva = dt_rec.fillna(dt_rec_fb)
 
+    dt_pickup = _parsear_datas_shopee(df[col_pickup_time]) if col_pickup_time else pd.Series(pd.NaT, index=df.index)
     dt_deliv = _parsear_datas_shopee(df[col_deliv_time]) if col_deliv_time else pd.Series(pd.NaT, index=df.index)
     dt_onhold = _parsear_datas_shopee(df[col_onhold_time]) if col_onhold_time else pd.Series(pd.NaT, index=df.index)
 
-    df_datas_mov = pd.concat([dt_rec_efetiva, dt_deliv, dt_onhold], axis=1)
+    df_datas_mov = pd.concat([dt_rec_efetiva, dt_pickup, dt_deliv, dt_onhold], axis=1)
     dt_ultima_mov = df_datas_mov.max(axis=1)
 
     df["Data_Recebimento"] = dt_rec_efetiva.dt.strftime("%d/%m/%Y %H:%M").fillna("")
@@ -238,12 +367,6 @@ def processar_dataframe_shopee(df_bruto, mapa_ceps=None, data_referencia=None):
 
     df["Status_Original"] = df[col_status].astype(str).str.strip()
     df["Status"] = df["Status_Original"].replace(MAPEAMENTO_STATUS_SHOPEE)
-
-    if col_driver:
-        df["Motorista"] = df[col_driver].fillna("").astype(str).str.strip()
-        df.loc[df["Motorista"].str.lower().isin(["", "nan", "none", "-"]), "Motorista"] = "(Sem Motorista)"
-    else:
-        df["Motorista"] = "(Sem Motorista)"
 
     out = pd.DataFrame({
         "Tracking Number": df[col_br].astype(str).str.strip(),
@@ -609,7 +732,7 @@ def _montar_html_em_rota_shopee(df_rota, titulo, subtitulo_base="", cap_dias=7, 
             <span class="pill pill-crit">🔥 4d+: {qtd_4p}</span>
         </div>
         <div class="legenda">
-            Colunas = <b>dias sem movimentar</b> (último Delivering/OnHold/Recebimento) • Mais atrasados no topo (🔥 = 4d+ | ⚠️ = 2d–3d)
+            Colunas = <b>dias sem movimentar</b> (último Pick Up/Delivering/OnHold/Recebimento) • Mais atrasados no topo (🔥 = 4d+ | ⚠️ = 2d–3d)
         </div>
         <table>
             <thead>
@@ -717,14 +840,21 @@ def gerar_prints_shopee_separados(df_shopee=None):
     titulo_map = {
         "Joao_Monlevade": "JML LOCAL (JOÃO MONLEVADE)",
         "Interior": "JML INTERIOR (INCL. SÃO GONÇALO)",
+        "JML_Outros_Motoristas": "XPT-JML (DEMAIS MOTORISTAS SHOPEE)",
         "Barao_SB_Catas": "SNB (SANTA BÁRBARA / BARÃO / CATAS ALTAS)",
+    }
+
+    todas_cidades_rotas = {
+        _normalizar_chave(c)
+        for lista in ROTAS_SHOPEE.values()
+        for c in lista
     }
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         page = browser.new_page(viewport={"width": 1280, "height": 2400})
         try:
-            # 1. EM ROTA (por região/base)
+            # 1. EM ROTA + OCORRÊNCIA (por região/base)
             for nome_rota, cidades in ROTAS_SHOPEE.items():
                 cidades_norm = {_normalizar_chave(c) for c in cidades}
                 df_reg = df_rota_all[df_rota_all["Cidade"].apply(_normalizar_chave).isin(cidades_norm)]
@@ -740,6 +870,19 @@ def gerar_prints_shopee_separados(df_shopee=None):
                 page.locator("#card").wait_for(state="visible", timeout=10000)
                 page.locator("#card").screenshot(path=caminho_png)
                 resultado["em_rota"].append({"base": base_rota, "rota": nome_rota, "titulo": titulo, "path": caminho_png})
+
+            # 1B. Garante que NENHUM pacote Em Rota/Ocorrência fique de fora caso falte CEP/cidade
+            df_outros_rota = df_rota_all[~df_rota_all["Cidade"].apply(_normalizar_chave).isin(todas_cidades_rotas)]
+            if not df_outros_rota.empty:
+                nome_rota = "JML_Outros_Motoristas"
+                titulo = titulo_map[nome_rota]
+                html = _montar_html_em_rota_shopee(df_outros_rota, titulo, subtitulo_base="Base JML", tema="rota")
+                if html:
+                    caminho_png = os.path.join(DIRETORIO_BASE, f"em_rota_shopee_{nome_rota}.png")
+                    page.set_content(html)
+                    page.locator("#card").wait_for(state="visible", timeout=10000)
+                    page.locator("#card").screenshot(path=caminho_png)
+                    resultado["em_rota"].append({"base": "JML", "rota": nome_rota, "titulo": titulo, "path": caminho_png})
 
             # 2. RESTANTE (Na Base / Expedir / Ocorrência -> Liderança, separado por base JML e SNB)
             for base_sp, titulo_base in (
