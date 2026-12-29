@@ -244,13 +244,15 @@ class TestTorreOperacao(unittest.TestCase):
         # Motorista atrasado aparece antes do motorista 0d na mesma cidade
         self.assertLess(html_sp.index("MOTORISTA_ATRASADO"), html_sp.index("MOTORISTA_ATIVO"))
 
-        # Valida separação Em Rota vs Restante (Liderança) no resumo aging
-        res_rota = termometro_operacao.resumir_aging_shopee(df_out, base="JML", escopo="em_rota")
-        res_rest = termometro_operacao.resumir_aging_shopee(df_out, base="SNB", escopo="restante")
-        self.assertEqual(res_rota["total"], 2)
-        self.assertEqual(res_rest["total"], 1)
-        self.assertEqual(res_rest["criticos_4p"], 1)
-        txt_lider = termometro_operacao.formatar_resumo_lideranca_whatsapp("Shopee SNB", res_rest)
+        # Valida separação Em Rota + Ocorrência (grupos) vs Expedir/Em Base (Liderança) no resumo aging
+        res_rota_jml = termometro_operacao.resumir_aging_shopee(df_out, base="JML", escopo="em_rota")
+        res_rota_snb = termometro_operacao.resumir_aging_shopee(df_out, base="SNB", escopo="em_rota")
+        res_rest_snb = termometro_operacao.resumir_aging_shopee(df_out, base="SNB", escopo="restante")
+        self.assertEqual(res_rota_jml["total"], 2)
+        self.assertEqual(res_rota_snb["total"], 1)  # OnHold (Ocorrência) vai junto com Em Rota!
+        self.assertEqual(res_rota_snb["criticos_4p"], 1)
+        self.assertIsNone(res_rest_snb)
+        txt_lider = termometro_operacao.formatar_resumo_lideranca_whatsapp("Shopee SNB", res_rota_snb)
         self.assertIn("LIDERANÇA", txt_lider)
         self.assertIn("5d:", txt_lider)
 

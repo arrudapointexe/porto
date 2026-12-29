@@ -95,6 +95,16 @@ TRADUCOES_STATUS = {
     "em rota de entrega": "EM ROTA",
     "delivering": "EM ROTA",
     "driver inventory": "EM ROTA",
+    "problem": "OCORRÊNCIA",
+    "abnormal": "OCORRÊNCIA",
+    "problem parcel": "OCORRÊNCIA",
+    "delivery failed": "OCORRÊNCIA",
+    "failed delivery": "OCORRÊNCIA",
+    "ndr": "OCORRÊNCIA",
+    "onhold": "OCORRÊNCIA",
+    "on hold": "OCORRÊNCIA",
+    "ocorrencia": "OCORRÊNCIA",
+    "ocorrência": "OCORRÊNCIA",
     "arrive": "Recebido no DS",
     "arrived at delivery station": "Recebido no DS",
     "arrived at ds": "Recebido no DS",
@@ -112,6 +122,7 @@ TRADUCOES_STATUS = {
 
 ORDEM_STATUS = [
     "EM ROTA",
+    "OCORRÊNCIA",
     "ATRIBUÍDO",
     "Inventário (Base)",
     "Recebido no DS",
@@ -444,8 +455,8 @@ def gerar_imagens_vencimentos_separadas(caminho_excel=None):
     itr_int = {normalizar_cidade(c) for c in ITR_INT_CITIES}
     snb_all = {normalizar_cidade(c) for c in SNB_LOC_CITIES + SNB_INT_CITIES}
 
-    df_rota = df[df["Waybill Status"] == "EM ROTA"].copy()
-    df_rest = df[df["Waybill Status"] != "EM ROTA"].copy()
+    df_rota = df[df["Waybill Status"].isin({"EM ROTA", "OCORRÊNCIA"})].copy()
+    df_rest = df[~df["Waybill Status"].isin({"EM ROTA", "OCORRÊNCIA"})].copy()
 
     recortes_em_rota = [
         (

@@ -546,10 +546,10 @@ def _montar_html_em_rota_shopee(df_rota, titulo, subtitulo_base="", cap_dias=7, 
     largura_min = max(680, 420 + len(agings) * 56)
     if tema == "base":
         grad_hdr = "linear-gradient(90deg, #7c2d12, #b45309)"
-        prefixo_hdr = "🏢 SHOPEE NA BASE / PENDÊNCIAS"
+        prefixo_hdr = "🏢 SHOPEE NA BASE / EXPEDIR"
     else:
         grad_hdr = "linear-gradient(90deg, #ee4d2d, #ff6b35)"
-        prefixo_hdr = "🟧 SHOPEE EM ROTA"
+        prefixo_hdr = "🟧 SHOPEE EM ROTA + OCORRÊNCIA"
 
     html = f"""<!DOCTYPE html>
 <html>
@@ -703,16 +703,16 @@ def _montar_html_em_rota_shopee(df_rota, titulo, subtitulo_base="", cap_dias=7, 
 def gerar_prints_shopee_separados(df_shopee=None):
     """
     Gera prints PNG da Shopee separados em:
-      - 'em_rota'  : APENAS 'Em Rota' (por região/base -> grupos de suporte)
-      - 'restante' : Ocorrência + Expedir + Em Base (por base JML / SNB -> privado da liderança)
+      - 'em_rota'  : 'Em Rota' + 'Ocorrência' (por região/base -> grupos de suporte)
+      - 'restante' : 'Expedir' + 'Em Base' (por base JML / SNB -> privado da liderança)
     """
     df = df_shopee if df_shopee is not None else carregar_shopee_consolidado()
     if df.empty:
         return {"em_rota": [], "restante": []}, "Sem dados consolidados da Shopee."
 
     resultado = {"em_rota": [], "restante": []}
-    df_rota_all = df[df["Status"] == "Em Rota"].copy()
-    df_rest_all = df[df["Status"].isin(["Ocorrência", "Expedir", "Em Base"])].copy()
+    df_rota_all = df[df["Status"].isin(["Em Rota", "Ocorrência"])].copy()
+    df_rest_all = df[df["Status"].isin(["Expedir", "Em Base"])].copy()
 
     titulo_map = {
         "Joao_Monlevade": "JML LOCAL (JOÃO MONLEVADE)",

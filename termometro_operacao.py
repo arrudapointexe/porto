@@ -407,7 +407,11 @@ def resumir_aging_imile(base=None, caminho_excel=ARQUIVO_IMILE, escopo="todos"):
 
         if col_status and escopo in ("em_rota", "restante"):
             st_lower = df[col_status].astype(str).str.strip().str.lower()
-            mask_rota = st_lower.isin({"out for delivery", "em rota de entrega", "delivering", "driver inventory"})
+            mask_rota = st_lower.isin({
+                "out for delivery", "em rota de entrega", "delivering", "driver inventory",
+                "problem", "abnormal", "problem parcel", "delivery failed", "failed delivery",
+                "ndr", "onhold", "on hold", "ocorrencia", "ocorrência",
+            })
             df = df[mask_rota] if escopo == "em_rota" else df[~mask_rota]
 
         return _montar_resumo_aging_df(df, col_mot=col_mot, col_aging="aging")
@@ -429,9 +433,9 @@ def resumir_aging_shopee(df_shopee, base=None, escopo="todos"):
 
         if "Status" in df.columns:
             if escopo == "em_rota":
-                df = df[df["Status"].astype(str).str.strip() == "Em Rota"]
+                df = df[df["Status"].astype(str).str.strip().isin(["Em Rota", "Ocorrência"])]
             elif escopo == "restante":
-                df = df[df["Status"].astype(str).str.strip().isin(["Ocorrência", "Expedir", "Em Base"])]
+                df = df[df["Status"].astype(str).str.strip().isin(["Expedir", "Em Base"])]
         return _montar_resumo_aging_df(df, col_mot="Motorista", col_aging="aging")
     except Exception as e:
         print(f"[TERMOMETRO] Aviso ao resumir aging Shopee: {e}")
