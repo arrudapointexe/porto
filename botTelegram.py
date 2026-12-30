@@ -1275,7 +1275,7 @@ def rotina_automatica_vencimentos_shopee():
 _suporte_horario_lock = threading.Lock()
 
 
-def rotina_automatica_suporte_horario(chat_aviso=None, usar_local=False):
+def rotina_automatica_suporte_horario(chat_aviso=None, usar_local=False, canal="whatsapp"):
     if not _suporte_horario_lock.acquire(blocking=False):
         if chat_aviso:
             bot.send_message(chat_aviso, "⏳ Já existe uma rodada de suporte (Aging/Em Rota + Termômetro) em andamento.")
@@ -1294,7 +1294,11 @@ def rotina_automatica_suporte_horario(chat_aviso=None, usar_local=False):
             importlib.reload(termometro_operacao)
             importlib.reload(shopee_expedicao)
             importlib.reload(rotina_horaria_suporte)
-            ok, resumo = rotina_horaria_suporte.executar_envio_horario_suporte(usar_shopee_local=usar_local)
+            ok, resumo = rotina_horaria_suporte.executar_envio_horario_suporte(
+                usar_shopee_local=usar_local,
+                canal=canal,
+                chat_id_telegram=chat_aviso or CHAT_ID_ALVO,
+            )
             if chat_aviso or not ok:
                 bot.send_message(chat_aviso or CHAT_ID_ALVO, resumo)
         except Exception as e:
@@ -1307,14 +1311,20 @@ def rotina_automatica_suporte_horario(chat_aviso=None, usar_local=False):
 
 @bot.message_handler(commands=['suporte_agora'])
 def command_suporte_agora(message):
-    bot.reply_to(message, "🚀 Disparando Aging iMile + Em Rota/Aging Shopee + Termômetro no WhatsApp...")
-    rotina_automatica_suporte_horario(chat_aviso=message.chat.id, usar_local=False)
+    bot.reply_to(message, "🚀 Gerando e enviando Aging iMile + Shopee + Termômetro aqui no Telegram...")
+    rotina_automatica_suporte_horario(chat_aviso=message.chat.id, usar_local=True, canal="telegram")
 
 
 @bot.message_handler(commands=['suporte_local'])
 def command_suporte_local(message):
-    bot.reply_to(message, "⚡ Testando envio de Aging iMile + Em Rota/Aging Shopee + Termômetro (usando planilhas locais)...")
-    rotina_automatica_suporte_horario(chat_aviso=message.chat.id, usar_local=True)
+    bot.reply_to(message, "⚡ Gerando e enviando Aging iMile + Shopee + Termômetro (planilhas locais) aqui no Telegram...")
+    rotina_automatica_suporte_horario(chat_aviso=message.chat.id, usar_local=True, canal="telegram")
+
+
+@bot.message_handler(commands=['suporte_wpp'])
+def command_suporte_wpp(message):
+    bot.reply_to(message, "📲 Disparando Aging iMile + Shopee + Termômetro no WhatsApp...")
+    rotina_automatica_suporte_horario(chat_aviso=message.chat.id, usar_local=True, canal="whatsapp")
 
 
 def relogio_do_bot():
